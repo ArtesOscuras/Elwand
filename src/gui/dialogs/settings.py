@@ -63,40 +63,71 @@ class SettingsDialog(tk.Toplevel):
         parent.rowconfigure(0, weight=0)
         parent.rowconfigure(1, weight=1)
         parent.rowconfigure(2, weight=0)
+        parent.rowconfigure(3, weight=0)
+        parent.rowconfigure(4, weight=0)
 
         tk.Label(
-            parent, text="System Prompts",
+            parent, text="System prompt",
             font=fonts.view_font_bold(11), fg=FG, bg=BG,
         ).grid(row=0, column=0, sticky="w", padx=15, pady=(10, 5))
 
-        prompts_frame = tk.Frame(parent, bg=BG_WIDGET)
-        prompts_frame.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 5))
-        prompts_frame.columnconfigure(0, weight=1)
-        prompts_frame.rowconfigure(0, weight=1)
+        system_frame = tk.Frame(parent, bg=BG_WIDGET)
+        system_frame.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 6))
+        system_frame.columnconfigure(0, weight=1)
+        system_frame.rowconfigure(0, weight=1)
 
-        self._prompts_text = tk.Text(
-            prompts_frame, bg=BG_WIDGET, fg=FG, insertbackground=FG,
+        self._system_text = tk.Text(
+            system_frame, bg=BG_WIDGET, fg=FG, insertbackground=FG,
             font=fonts.view_font(10), borderwidth=0, highlightthickness=0,
             wrap=tk.WORD, pady=8, padx=12,
         )
-        self._prompts_text.grid(row=0, column=0, sticky="nsew")
+        self._system_text.grid(row=0, column=0, sticky="nsew")
+        system_scroll = tk.Scrollbar(system_frame, orient=tk.VERTICAL,
+                                     command=self._system_text.yview)
+        system_scroll.configure(bg="#333333", troughcolor="#1a1a1a",
+                                activebackground="#555555", width=10,
+                                borderwidth=0, highlightthickness=0,
+                                elementborderwidth=0)
+        system_scroll.grid(row=0, column=1, sticky="ns")
+        self._system_text.configure(yscrollcommand=system_scroll.set)
 
-        scrollbar = tk.Scrollbar(prompts_frame, orient=tk.VERTICAL,
-                                 command=self._prompts_text.yview)
-        scrollbar.configure(bg="#333333", troughcolor="#1a1a1a",
-                            activebackground="#555555",
-                            width=10, borderwidth=0, highlightthickness=0,
-                            elementborderwidth=0)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self._prompts_text.configure(yscrollcommand=scrollbar.set)
+        header = tk.Frame(parent, bg=BG)
+        header.grid(row=2, column=0, sticky="ew", padx=15, pady=(4, 4))
+        header.columnconfigure(0, weight=1)
+        tk.Label(
+            header, text="Recurrent prompt",
+            font=fonts.view_font_bold(11), fg=FG, bg=BG,
+        ).grid(row=0, column=0, sticky="w")
 
-        self._prompts_text.tag_configure("section", foreground=INFO)
-        self._prompts_text.tag_configure("muted", foreground=FG_DIM)
+        self._recurrent_var = tk.BooleanVar(value=True)
+        self._recurrent_toggle = tk.Label(
+            header, text="", bg=BG, font=fonts.view_font_bold(11),
+            cursor="", padx=8, pady=2,
+        )
+        self._recurrent_toggle.grid(row=0, column=1, sticky="e")
+        self._recurrent_toggle.bind("<Button-1>", lambda e: self._toggle_recurrent())
 
-        self._refresh_prompts()
+        recurrent_frame = tk.Frame(parent, bg=BG_WIDGET)
+        recurrent_frame.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 6))
+        recurrent_frame.columnconfigure(0, weight=1)
+
+        self._recurrent_text = tk.Text(
+            recurrent_frame, bg=BG_WIDGET, fg=FG, insertbackground=FG,
+            font=fonts.view_font(10), borderwidth=0, highlightthickness=0,
+            wrap=tk.WORD, height=5, pady=8, padx=12,
+        )
+        self._recurrent_text.grid(row=0, column=0, sticky="ew")
+        recurrent_scroll = tk.Scrollbar(recurrent_frame, orient=tk.VERTICAL,
+                                        command=self._recurrent_text.yview)
+        recurrent_scroll.configure(bg="#333333", troughcolor="#1a1a1a",
+                                   activebackground="#555555", width=10,
+                                   borderwidth=0, highlightthickness=0,
+                                   elementborderwidth=0)
+        recurrent_scroll.grid(row=0, column=1, sticky="ns")
+        self._recurrent_text.configure(yscrollcommand=recurrent_scroll.set)
 
         btn_frame = tk.Frame(parent, bg=BG)
-        btn_frame.grid(row=2, column=0, sticky="ew", padx=15, pady=(5, 10))
+        btn_frame.grid(row=4, column=0, sticky="ew", padx=15, pady=(5, 10))
 
         save_btn = tk.Label(
             btn_frame, text="  Save  ", bg="#222222", fg=SUCCESS,
@@ -108,29 +139,52 @@ class SettingsDialog(tk.Toplevel):
         save_btn.bind("<Enter>", lambda e: save_btn.config(bg="#333333"))
         save_btn.bind("<Leave>", lambda e: save_btn.config(bg="#222222"))
 
+        self._refresh_prompts()
+
     def _refresh_prompts(self):
         prompts = self._config.get("prompts", {})
-        self._prompts_text.delete("1.0", tk.END)
-        for key, text in prompts.items():
-            self._prompts_text.insert(tk.END, f"\u2500\u2500 {key} \u2500\u2500\n", "section")
-            self._prompts_text.insert(tk.END, f"{text}\n\n")
+        self._system_text.delete("1.0", tk.END)
+        self._system_text.insert("1.0", prompts.get("system", ""))
+
+        data = _app_settings.get("recurrent_prompt")
+        if not isinstance(data, dict):
+            enabled = True
+            text = _app_settings.DEFAULT_RECURRENT_PROMPT
+        else:
+            enabled = bool(data.get("enabled", True))
+            text = data.get("text", _app_settings.DEFAULT_RECURRENT_PROMPT)
+        self._recurrent_var.set(enabled)
+        self._recurrent_text.delete("1.0", tk.END)
+        self._recurrent_text.insert("1.0", text or "")
+        self._refresh_recurrent_toggle()
+
+    def _refresh_recurrent_toggle(self):
+        on = self._recurrent_var.get()
+        self._recurrent_toggle.config(
+            text="  ON  " if on else " OFF ",
+            fg=SUCCESS if on else FG_DIM,
+        )
+
+    def _toggle_recurrent(self):
+        current = self._recurrent_var.get()
+        self._recurrent_var.set(not current)
+        data = _app_settings.get("recurrent_prompt")
+        if not isinstance(data, dict):
+            data = {"text": _app_settings.DEFAULT_RECURRENT_PROMPT}
+        data["enabled"] = not current
+        _app_settings.set("recurrent_prompt", data)
+        _app_settings.save()
+        self._refresh_recurrent_toggle()
 
     def _prompts_save(self):
-        content = self._prompts_text.get("1.0", "end-1c")
-        prompts = {}
-        sections = content.split("\u2500\u2500 ")
-        for sec in sections:
-            if not sec.strip():
-                continue
-            parts = sec.split(" \u2500\u2500\n", 1)
-            if len(parts) != 2:
-                continue
-            key = parts[0].strip()
-            text = parts[1].strip()
-            if key:
-                prompts[key] = text
-        self._config["prompts"] = prompts
+        prompts = self._config.setdefault("prompts", {})
+        prompts["system"] = self._system_text.get("1.0", "end-1c").strip()
         llm.config.save(self._config)
+        _app_settings.set("recurrent_prompt", {
+            "enabled": bool(self._recurrent_var.get()),
+            "text": self._recurrent_text.get("1.0", "end-1c").rstrip(),
+        })
+        _app_settings.save()
         self._refresh_prompts()
 
     # ─── Safety Tab ──────────────────────────────────────────

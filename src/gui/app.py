@@ -581,12 +581,6 @@ def _wifi_monitor_running():
         return False
 
 
-_PROGRESS_NOTE = (
-    "\n\n[progress] Before finishing, call progress_append with at most 2 "
-    "short lines of what you did (Done only)."
-)
-
-
 class App(tk.Tk):
     def __init__(self):
         fonts.register_before_tk()
@@ -5248,6 +5242,14 @@ class App(tk.Tk):
 
         return _on_tool
 
+    @staticmethod
+    def _turn_notes():
+        try:
+            from src import settings as _settings
+            return _settings.recurrent_prompt()
+        except Exception:
+            return ""
+
     def _agent_ask(self, prompt):
         import threading, re
         if getattr(self, '_llm_running', False):
@@ -5259,8 +5261,9 @@ class App(tk.Tk):
         def _clean(text):
             return _tool_xml_re.sub('', text)
         self._inject_context()
+        notes = self._turn_notes()
         self._llm_messages.append({"role": "user",
-                                   "content": prompt + _PROGRESS_NOTE})
+                                   "content": prompt + ("\n\n" + notes if notes else "")})
         self._new_llm_request_id()
         self._llm_session()
         self._save_session()
@@ -5346,8 +5349,9 @@ class App(tk.Tk):
         self._llm_running = True
         self._agent_stop_event = threading.Event()
         self._inject_context()
+        notes = self._turn_notes()
         self._llm_messages.append({"role": "user",
-                                   "content": prompt + _PROGRESS_NOTE})
+                                   "content": prompt + ("\n\n" + notes if notes else "")})
         self._new_llm_request_id()
         self._llm_session()
         self._save_session()

@@ -428,8 +428,7 @@ the tools).
 `reports/progress.md` is seeded by `sessions.create()` with a `# Progress` header
 only, and is an **append-only log**: `progress_append` (agent and consultor) adds
 1-2 short Done lines per turn, capped and validated in the handler. Elwand appends
-a one-line `[progress]` note to every user prompt (the note lives in the user
-message, so it does not affect the cached prompt prefix). The tool is hidden from
+the editable **recurrent prompt** to every user prompt (default: a `[progress]` line that asks for `progress_append` plus a `[style]` line asking for short, non-repetitive answers). The recurrent prompt lives in the user message, so it does not affect the cached prompt prefix; it is edited in Settings > Prompts with an ON/OFF switch and stored in `settings.json`. The tool is hidden from
 the console tool log. It is a normal report file, so it appears in the Reports
 view and can be read like any other report.
 
@@ -970,7 +969,7 @@ Elwand integrates with LLMs via an extensible provider system supporting any Ope
 * `ollama.py` — reads server-side state (Elwand never starts/configures the Ollama server): `list_models` (`/api/tags`), `running_context` (`/api/ps` `context_length`), `modelfile_context` (`/api/show` `num_ctx`), and `resolve_context` (running > Modelfile). Ollama's OpenAI-compatible endpoint **ignores `num_ctx`** and uses the Modelfile/server default (~4096), so for an Ollama provider `_get_model_context_limit()` uses the **server value** (cached ~15 s, refreshed in a background thread) instead of the model's theoretical max; fallback is `DEFAULT_CONTEXT` (4096). The provider editor's Detect lists the models and shows the server context (it only pre-fills the field when empty, so a user value is preserved).
 * **Ollama per-model context:** a positive provider `context_limit` is treated as the desired window and enforced by creating/using a **derived model** `<model>-ctx<N>` via `POST /api/create` (`from` the base model + `parameters.num_ctx`; it references the base blobs, so it costs almost no disk). `LLMClient._apply_ollama_context()` (called from `_ensure_client`, i.e. in a worker thread) switches the request model to that derivative; `ensure_context_model()` skips creation when it already exists. This is the only way to make a specific context effective without restarting the server (the env var `OLLAMA_CONTEXT_LENGTH` is global and needs a restart). The old `<model>-ctx<N>` variants are not deleted automatically.
 * `client.py` — `LLMClient` wraps `openai.OpenAI`. `chat()` / `chat_stream()` / `chat_with_tools()`. Prepends purpose-specific system prompt unless messages already contain a `system` role. Timeout: 300s. `chat_with_tools()` is fully streaming (`stream=True` + `stream_options={"include_usage": True}`), checks `stop_event` per chunk, and returns the accumulated final `content` string (or `None`).
-* `settings.py` — Settings dialog: **Models** tab (provider cards, click to edit/set active) + **Prompts** tab (editable system prompts per purpose).
+* `settings.py` — Settings dialog: **Models** tab (provider cards, click to edit/set active) + **Prompts** tab: a large **System prompt** box (edits `prompts.system`; other prompt keys such as `investigate_interests` are preserved untouched in `llm.json` and are no longer shown) and a smaller **Recurrent prompt** box with an ON/OFF switch (default ON). The recurrent prompt is appended to every user turn in agent and consultor mode and is stored in `settings.json` as `recurrent_prompt: {enabled, text}` (`src/settings.py: DEFAULT_RECURRENT_PROMPT` / `recurrent_prompt()`); the tab's Save button writes the system prompt and the recurrent text, while toggling the switch saves immediately.
 
 **Opencode Headers Mimic (`client.py`):**
 
@@ -1017,6 +1016,19 @@ Both modes display the model output in white, marked with a colored `▣` (blue 
 * All LLM calls run in daemon threads. Output dispatched to main thread via `app._safe_after(callback, *args)`.
 * The `openai` library is used for all providers by setting a custom `base_url`.
 * System prompts are configurable per purpose (`system`, `investigate_interests`).
+
+**Turn Notes / Recurrent Prompt:**
+
+Every user turn in agent and consultor mode gets the **recurrent prompt**
+appended after the user text (`App._turn_notes()` → `settings.recurrent_prompt()`).
+Default (`src/settings.py: DEFAULT_RECURRENT_PROMPT`):
+
+```
+[progress] Before finishing, call progress_append with at most 2 short lines of what you did (Done only).
+[style] Keep answer short, no recap, no long explanation unless asked. Expand only when the user requests detail.
+```
+
+It is stored in `settings.json` as `recurrent_prompt: {"enabled": bool, "text": str}` (missing → enabled with the default; disabled or empty → nothing is appended). It is edited in **Settings → Prompts** in its own box with an ON/OFF switch (ON green, OFF grey); toggling saves immediately, the **Save** button persists the text (and the system prompt). No code change is needed to adjust the wording.
 
 **Provider Edit Dialog:**
 
