@@ -54,7 +54,21 @@ _PROGRESS_PROMPT = (
 _RENAMED_TOOLS = (
     ("check_evidences", "check_navigations"),
     ("read_evidence", "read_navigation"),
-    ("delete_evidence", "delete_navigation"),
+)
+
+# Phrases removed with the rename/delete tools, cleaned from saved prompts.
+_REMOVED_TOOL_PHRASES = (
+    ("- Use poc_rename to rename a POC.\n", ""),
+    ("- Use report_rename to rename a report.\n", ""),
+    ("- POCs: poc_rename, poc_exec (create and edit them with write/edit).\n"
+     "- Reports: report_rename (create and edit them with write/edit).",
+     "- POCs: poc_exec (create and edit them with write/edit).\n"
+     "- Reports: create and edit them with write/edit."),
+    ("delete_file, ", ""),
+    ("delete_navigation, ", ""),
+    ("delete_evidence, ", ""),
+    ("Use `delete cache` or `delete_file(cache, filename)` to remove.",
+     "Use `delete cache` to remove."),
 )
 
 # Tool names replaced by the generic file tools (read/grep/glob).
@@ -64,6 +78,22 @@ _PROMPT_TOOL_RENAMES = (
     ("report_read", "read"),
     ("read_cache", "read"),
     ("list_files", "glob"),
+    ("poc_write", "write"),
+    ("poc_edit", "edit"),
+    ("report_write", "write"),
+    ("report_edit", "edit"),
+)
+
+_WRITE_PROMPT_BLOCK = (
+    "Writing:\n"
+    "- write <path> <content> creates or overwrites a file (parent directories "
+    "are created). An existing file must be read first (and unchanged); a UTF-8 "
+    "BOM is preserved.\n"
+    "- edit <path> <oldString> <newString> [replaceAll] replaces exact text in "
+    "one file; oldString must be unique unless replaceAll is true; line endings "
+    "and a BOM are preserved.\n"
+    "- Writing outside the working directory requires 'Agent can write/execute "
+    "outside the working directory' in Settings > Safety.\n\n"
 )
 
 _FILEPROMPT_BLOCK = (
@@ -157,9 +187,13 @@ _DEFAULTS = {
             "subdomains, credentials, hashes, passwords, people.\n"
             "- Files: read <path> [offset, limit] reads a file or lists a directory; grep "
             "<pattern> [path, include, limit] searches file contents; glob <pattern> "
-            "[path, limit] lists files by pattern (supports **). Reading anywhere is "
-            "allowed: use them to inspect the working directory, downloaded sources, "
-            "loot and tool output.\n"
+            "[path, limit] lists files by pattern (supports **); write <path> <content> "
+            "creates or overwrites a file; edit <path> <oldString> <newString> "
+            "[replaceAll] replaces exact text in one file. Reading anywhere is allowed: "
+            "use them to inspect the working directory, downloaded sources, loot and tool "
+            "output. Read a file before overwriting or editing it; writing outside the "
+            "working directory needs 'Agent can write/execute outside the working "
+            "directory' in Settings > Safety.\n"
             "- Network: list_interfaces, scan_interface, scan_ip, stop_scan, "
             "port_scan(tcp|udp) (returns common ports immediately then continues full "
             "scan in background — results via check_machine), ping, nslookup, "
@@ -174,9 +208,10 @@ _DEFAULTS = {
             "- Wordlists: dicma_generate_users, dicma_generate_passwords, "
             "dicma_generate_rules, dicma_find_related.\n"
             "- Infrastructure: listener(start|stop), connect(ssh|sftp|ftp|winrm), "
-            "delete_file, shell operations. Large tool outputs are saved to cache/; read "
-            "them with read(path=\"cache/<file>\") and search them with grep.\n"
-            "- POCs: poc_write, poc_edit, poc_rename, poc_exec (read them with read).\n- Reports: report_write, report_edit, report_rename (read them with read).\n\n"
+            "shell operations. Large tool outputs are saved to cache/; read them with "
+            "read(path=\"cache/<file>\") and search them with grep.\n"
+            "- POCs: poc_exec (create and edit them with write/edit).\n"
+            "- Reports: create and edit them with write/edit.\n\n"
              "Tools usage:\n"
              "- Always invoke tools through the function calling API — never emit "
              "raw XML, <invoke> tags, or any XML/DSML markup to call a tool.\n"
@@ -229,15 +264,13 @@ _DEFAULTS = {
             "Elwand already has a reverse shell listener at ports 8443 (no root) "
             "or 443 (root).\n"
             "- Read a POC with read before overwriting or editing it.\n"
-            "- read numbers lines as 'N: content'; do not include the 'N: ' prefix in poc_edit old_string/new_string.\n"
-            "- Use poc_rename to rename a POC.\n"
+            "- read numbers lines as 'N: content'; do not include the 'N: ' prefix in edit oldString/newString.\n"
             "- After write or edit every POC stop, and ask user what to do.\n\n"
             "Rules for report generation or edition:\n"
             "- Report must only be generated when requested by user.\n"
             "- Report markdown usage recommended.\n"
             "- Read a report with read before overwriting or editing it.\n"
-            "- read numbers lines as 'N: content'; do not include the 'N: ' prefix in report_edit old_string/new_string.\n"
-            "- Use report_rename to rename a report.\n\n"
+            "- read numbers lines as 'N: content'; do not include the 'N: ' prefix in edit oldString/newString.\n\n"
             + _NAVIGATIONS_PROMPT
             + _WORKSPACE_PROMPT
         ),
@@ -327,12 +360,16 @@ def load():
             "If invoked, it returns an error.")
         if "grep <pattern>" not in updated:
             updated = updated.rstrip() + "\n\n" + _FILEPROMPT_BLOCK
+        if "edit <path>" not in updated:
+            updated = updated.rstrip() + "\n\n" + _WRITE_PROMPT_BLOCK
         if "Navigations:" not in updated:
             updated = updated.rstrip() + "\n\n" + _NAVIGATIONS_PROMPT
         if "Workspace layout:" not in updated:
             updated = updated.rstrip() + "\n\n" + _WORKSPACE_PROMPT
         if "progress.md" not in updated:
             updated = updated.rstrip() + "\n\n" + _PROGRESS_PROMPT
+        for phrase, replacement in _REMOVED_TOOL_PHRASES:
+            updated = updated.replace(phrase, replacement)
         sys_prompt = updated
     if sys_prompt:
         prompts["system"] = sys_prompt

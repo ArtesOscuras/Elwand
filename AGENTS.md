@@ -430,16 +430,17 @@ shows up in the Reports view and can be read/edited like any other report; the
 system prompt tells the agent to keep it updated.
 
 `src/permissions.py` (pure Python, thread-safe, no tkinter) holds the policy the
-agent tools use (`read`/`grep`/`glob` already resolve through it; future
-write/execute tools must use `require`):
+agent tools use (`read`/`grep`/`glob` for resolution, `write`/`edit` through
+`require`):
 
 * `working_root()` / `resolve(path, base)` — canonical path, with `~` and relative
   paths resolved from the working directory; symlinks are resolved, so a link
   pointing outside is classified as external.
 * `require("read"|"write"|"execute", path, tool=..., reason=...)` — raises
-  `PermissionDenied`. **Read is allowed by default anywhere; write and execute are
-  allowed only inside the working directory and denied outside** (a user approval
-  layer will be added later on top of `require`).
+  `PermissionDenied`. **Read is allowed by default anywhere. Write and execute are
+  allowed inside the working directory; outside they are denied unless the setting
+  `agent_write_exec_outside` is enabled** (Settings > Safety, default off; a single
+  on/off flag instead of OpenCode's per-request prompt).
 * `evaluate` / `is_inside` / `write_allowed` / `execute_allowed` — non-raising
   helpers; `set_audit(cb)` registers an audit callback.
 
@@ -1029,7 +1030,7 @@ The provider editor lives in `src/gui/dialogs/settings.py` as the module-level `
 
 ### Agent Tool-Calling (`src/llm/client.py` → `chat_with_tools()`)
 
-The agent mode gives the LLM the ability to call **62 tool schemas** (61 functional tools plus the decorative `bash` placeholder, see below) that read and modify application state and trigger network operations. It is activated by cycling into agent mode with **Tab** (see "Console integration").
+The agent mode gives the LLM the ability to call **56 tool schemas** (55 functional tools plus the decorative `bash` placeholder, see below) that read and modify application state and trigger network operations. It is activated by cycling into agent mode with **Tab** (see "Console integration").
 
 **Tool-calling loop** (fully streaming):
 
@@ -1061,7 +1062,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 
 **Decorative placeholder tool:** `bash` is **purely decorative** — it exists only so the declared tool list sent to the API mimics the opencode client (which lists `bash` first). It is **not functional and is not meant to be implemented until the execution layer exists**; its `description` says so, its handler (`_bash`) always returns a "not functional" message, and the system prompt warns the model never to call it. It is declared in `TOOLS` for both agent and consultor requests but is intentionally **not** in `CONSULTOR_TOOLS`. `read` is now a real tool (see Files below).
 
-**61 functional tools** in nine categories:
+**55 functional tools** in eight categories:
 
 **Data tools** (23) — query and manipulate inventory, no `tool_context` needed:
 
@@ -1098,35 +1099,43 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `add_person` | Add a person to the people inventory (`first_name`, `last_name`, `company`, `domain`, `username`, `role`, `linkedin_url`, `source`, `interests`) |
 | `delete_person` | Delete a person by ID |
 
-**File tools** (3) — read-only (allowed in consultor), no `tool_context` needed:
+**File tools** (5) — `read`/`grep`/`glob` are read-only (allowed in consultor) and `write`/`edit` mutate; no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
-| `read` | Read a file or directory. Files: 1-based `N: content` lines, max 2000 lines / 50 KB per call, lines clipped at 2000 chars, `offset`/`limit` paging, binary rejected, images reported as MIME/size (no attachment), invalid UTF-8 is an error. Directories: one entry per line, subdirectories end with `/`, paginated. Relative paths resolve from the working directory; absolute paths anywhere are allowed (read is allowed outside). Marks POCs/reports as read for the write-before-read guard. |
+| `read` | Read a file or directory. Files: 1-based `N: content` lines, max 2000 lines / 50 KB per call, lines clipped at 2000 chars, `offset`/`limit` paging, binary rejected, images reported as MIME/size (no attachment), invalid UTF-8 is an error. Directories: one entry per line, subdirectories end with `/`, paginated. Relative paths resolve from the working directory; absolute paths anywhere are allowed (read is allowed outside). Marks the file in the generic read registry (and in the POC/report registries when applicable). |
 | `grep` | Regex content search (`pattern`, optional `path`, `include` file glob, `limit` max 100). Returns matching file paths, line numbers and bounded previews; binary files skipped. |
 | `glob` | Files by glob pattern (`*`, `?`, `**`) under `path`; absolute results, `limit` max 100. |
+| `write` | Create or overwrite a file (`path`, `content`), creating parent directories. An existing file MUST be read with `read` first and unchanged. Preserves an existing UTF-8 BOM and writes atomically (temp + `os.replace`, keeping the mode). Returns `Created/Wrote file successfully: <path>`. Outside the working directory it is denied unless `agent_write_exec_outside` is enabled (Settings > Safety). |
+| `edit` | Exact replacement in one file (`path`, `oldString`, `newString`, `replaceAll`). The file must exist and MUST be read first and unchanged; `oldString` must be non-empty and unique unless `replaceAll` is true; identical strings are rejected. Converts the replacement to the file's line endings, preserves BOM, writes atomically. Returns `Edited file successfully: <path>`, the replacement count and a diff preview. Same outside-directory policy as `write`. |
 
-Implementation (`src/llm/filesearch.py`, standard library only):
+Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` for write/edit):
 
-* Every handler resolves the path with `permissions.resolve` (expands `~`, relative
-  to the working directory, symlinks resolved). **Reads are not confined**: any
-  absolute path the user can read is allowed; `grep`/`glob` default to the working
-  directory.
+* Every handler resolves the path with `permissions.resolve`/`require` (expands `~`,
+  relative to the working directory, symlinks resolved). **Reads are not confined**:
+  any absolute path the user can read is allowed; `grep`/`glob` default to the
+  working directory.
 * `read` streams lines (a huge single line is never loaded whole), caps at 2000
   lines / 50 KB per call, clips lines at 2000 chars, rejects binary files (known
   extensions, NUL byte or >30% non-printable; PDF included), requires valid UTF-8
   and reports images (png/jpeg/gif/webp) with MIME and size instead of attaching
-  them. It marks POCs/reports as read (`_mark_file_read` → `_poc_reads` /
-  `_report_reads`) so `poc_write`/`poc_edit`/`report_write`/`report_edit` accept the
-  overwrite.
+  them. It marks files in `_file_reads` (generic) and in `_poc_reads`/`_report_reads`
+  when the path is inside those folders.
 * `grep` is a pure-Python walk (no ripgrep dependency): regex, optional `include`
   glob, 100-match cap, 2.5 s budget, skips files >10 MB and binary files, and skips
   `.git`/`node_modules`/`__pycache__`/virtualenvs. Output groups matches per file
   with `Line N: preview` and a truncation note.
 * `glob` uses `glob.glob(recursive=True)`; only regular files are returned as
   absolute paths, capped at 100 with a truncation note.
-* Directory listings sort directories first, then files (case-insensitive), with a
-  trailing `/` on directories.
+* `write`/`edit` resolve through `permissions.require("write", path)`: allowed inside
+  the working directory; outside only when the `agent_write_exec_outside` setting is
+  on. They keep Elwand's read-before-write guard via the generic `_file_reads`
+  registry (`realpath` + `mtime_ns`): an existing file must have been read with
+  `read` and not changed since (a changed mtime asks for a re-read). `write` creates
+  parent directories and preserves an existing UTF-8 BOM. `edit` rejects an empty
+  `oldString` (use `write` to create), rejects identical strings, converts the new
+  text to the file's line endings, preserves BOM and returns a diff preview. Both
+  write atomically (temp file + `os.replace`) and keep the target mode.
 * `TOOL_BYTE_LIMITS["read"]` is 60 KB so a full 50 KB page is not re-truncated by
   `_bound_tool_output`.
 
@@ -1170,35 +1179,24 @@ Implementation (`src/llm/filesearch.py`, standard library only):
 | `bruteforce_start` | Start a brute force attack (`protocol`, `target`, optional `port`) |
 | `fuzz_start` | Start directory/vhost/DNS fuzzing (`method`, `target`, `wordlist`, optional `port`, `scheme`, `skip_codes`, `hide_size`, `workers`). Performs wildcard detection before scanning — aborts if catch-all found. Runs asynchronously — directory hits are saved (with port/scheme) to the resolved machine **and**, for domain targets, also to the domain (registered if needed); vhost/DNS hits go to `subdomains`. Use `check_fuzz_results` to retrieve them. |
 
-**Infrastructure tools** (8) — manage services, files, navigations, and shell sessions:
+**Infrastructure tools** (6) — manage services and shell sessions:
 
 | Tool | Description |
 |---|---|
 | `listener` | Start or stop a background service (action: "start" or "stop", service: "shells-listener" or "mdns-listener"). Requires `tool_context` |
-| `delete_file` | Delete a dictionary, rule, POC, or cache file (`file_type`, `filename`) |
-| `delete_navigation` | Delete a navigation session by name, or `"all"` |
 | `delete_shell` | Delete a shell session by ID, or `"all"` |
 | `shell_exec` | Send a command to a shell session and wait for output |
 | `shell_wait` | Wait for more output from a running shell command |
 | `shell_interrupt` | Interrupt a running shell command (sends Ctrl+C) |
 | `connect` | Connect to a remote machine via SSH, SFTP, FTP, or WinRM using stored credentials (protocol arg) |
 
-**POC tools** (4) — create, edit, rename, and execute proof-of-concept scripts in the `pocs/` directory, no `tool_context` needed:
+**POC tools** (1) — execute proof-of-concept scripts in `pocs/` (create and edit them with `write`/`edit`), no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
-| `poc_write` | Create or overwrite a `.py` file in `pocs/` (`filename`, `content`, content may be empty). Existing files MUST be read with `read` first. Rejects non-`.py` names; path-traversal protected. Returns `Wrote file successfully.` plus Python syntax diagnostics. |
-| `poc_edit` | Edit a POC by exact replacement (`filename`, `old_string`, `new_string`, optional `replace_all`). Existing files MUST be read with `read` first. `old_string=''` creates the file if missing or overwrites it if present. Normalizes CRLF and preserves the file's line ending. Returns `Edit applied successfully.` plus syntax diagnostics. Use `poc_rename` to rename. |
-| `poc_rename` | Rename a POC (`filename`, `new_filename`); both must end in `.py` and the target must not exist. |
 | `poc_exec` | Execute a POC Python script (`filename`) and return its output. Output truncated to last 5000 chars if too large. Respects the "Agent can execute POCs" safety setting. |
 
-Read tracking: `read` (when the path is inside `pocs/`) records the resolved POC path and its `mtime_ns` in the App's `_poc_reads` (cleared on `reset`/session switch/delete); `poc_write`/`poc_edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing; `poc_rename` carries the mark to the new path when the source was read. A module-level dict is the fallback when `tool_context` is `None`.
-
-**Report tools** (3) — create, edit, and rename markdown reports in the `reports/` directory, no `tool_context` needed:
-
-| Tool | Description |
-|---|---|
-| `report_write` | Create or overwrite a `.md` report (`filename`, `content`, content may be empty). Existing files MUST be read with `read` first. Rejects non-`.md` names; path-traversal protected. Returns `Wrote file successfully.` |
+Read tracking: `read` records the file in the generic `_file_reads` registry and, when the path is inside `pocs/`, in `_poc_reads`; `write`/`edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing. A module-level dict is the fallback when `tool_context` is `None`.
 
 **POC system overview:**
 
@@ -1242,7 +1240,7 @@ POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonst
 
 ### Reports System
 
-Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, written by `sessions.create()`). They can be created/edited manually through the GUI, or generated by the agent via the `report_write`/`report_edit`/`report_rename` tools (read them with `read`).
+Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, written by `sessions.create()`). They can be created/edited manually through the GUI, or generated by the agent with `write`/`edit` (read them with `read`).
 
 **Directory and path resolution:**
 - `src/elwand_paths.py` — `reports_dir()` returns `Path` to `<session>/workingdirectory/reports/`, created lazily.
@@ -1262,10 +1260,8 @@ Reports are markdown documents (`.md`) that record findings. They are stored in 
 - `delete all` preserves the `reports/` directory (reports are user findings, not transient operational data), so the report read marks are kept too.
 
 **Agent tools:**
-- `report_write` — create/overwrite a `.md` report (`filename`, `content`, content may be empty). Existing files MUST be read with `read` first. Path-traversal protected; returns `Wrote file successfully.` Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
-- `report_edit` — exact replacement (`filename`, `old_string`, `new_string`, `replace_all`); existing reports MUST be read first; `old_string=''` creates or overwrites; CRLF normalized and the file's ending preserved; returns `Edit applied successfully.`
-- `report_rename` — rename a report (`filename`, `new_filename`); both `.md`; target must not exist.
-Read tracking: `read` (when the path is inside `reports/`) records the resolved path and its `mtime_ns` in `App._report_reads` (cleared on `reset`, session switch and `delete report`; kept by `delete all` because reports are preserved). `report_write`/`report_edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing; `report_rename` transfers the mark when the source was read. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
+- Reports are created/overwritten with `write(path="reports/<file>.md", content)` and edited with `edit`; existing files must be read first. Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
+Read tracking: `read` records the file in `_file_reads` and, when the path is inside `reports/`, in `_report_reads`; `write`/`edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
 
 **Implementation details for POC tools** (`src/llm/tools.py`):
 
@@ -1371,7 +1367,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - Directory: `<session>/workingdirectory/cache/` (created lazily)
 - Files named `tool_{timestamp}_{tool_name}.txt`
 - Cleaned on `reset` command or `delete cache`
-- Tools: `glob` to list (`glob(pattern="cache/*")`), `read(path="cache/<file>", offset=1)` to read, or `grep(pattern="...", path="cache")` to search cached files. Use `delete cache` or `delete_file(cache, filename)` to remove.
+- Tools: `glob` to list (`glob(pattern="cache/*")`), `read(path="cache/<file>", offset=1)` to read, or `grep(pattern="...", path="cache")` to search cached files. Use `delete cache` to remove.
 
 **Webfetch HTML Cleaning:**
 - Before HTML-to-markdown conversion, non-content elements are stripped via `_strip_html_non_content()` in `src/llm/web.py`
@@ -1550,7 +1546,7 @@ Every model tool call (agent and consultor) is logged by `App._make_tool_logger(
 [*]   [tool] <tool> <args> → <display summary> (~N tokens)
 ```
 
-- `_tool_display()` produces the summary: a few tools get a dedicated one (`webfetch`, `websearch`, `read`, `grep`, `glob`, `poc_*`, `report_*`, `port_inspector`); `check_*`/`list_repo` use their first line; the default collapses the whole result with `" ".join(str(result).split())`, truncated to 117 chars. **Never emit multi-line tool summaries.**
+- `_tool_display()` produces the summary: a few tools get a dedicated one (`webfetch`, `websearch`, `read`, `grep`, `glob`, `write`, `edit`, `poc_exec`, `port_inspector`); `check_*`/`list_repo` use their first line; the default collapses the whole result with `" ".join(str(result).split())`, truncated to 117 chars. **Never emit multi-line tool summaries.**
 - `~N tokens` is the existing estimate `len(result) // 4` (the result is already bounded by `_bound_tool_output`).
 - `Console.tool(name, args, result, display, tokens)` writes the line at column 0 (no leading indent) and tags only the **tool name** (not the `*`). The name underlines on hover and is clickable on the disabled `Text`; clicking toggles **inline details immediately below the line, in the same console** (no separate window): `Parameters:` with the full JSON args and `Output:` with the result (capped at 50k chars, `... (truncated)` marker). Clicking the name again removes the details.
 - Details are inserted dynamically at the line end; the position is recomputed from the tool-name tag each time, so expanding an earlier line does not shift later tool lines' anchors.

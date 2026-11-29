@@ -59,11 +59,22 @@ def is_inside(path, root=None) -> bool:
         return False
 
 
+def _outside_allowed() -> bool:
+    """Settings > Safety: allow write/execute outside the working directory."""
+    try:
+        from src import settings
+        return bool(settings.get("agent_write_exec_outside", False))
+    except Exception:
+        return False
+
+
 def _inside_action(action, target) -> bool:
     if target is None:
         # Execution defaults to the working directory itself.
         return True
-    return is_inside(target)
+    if is_inside(target):
+        return True
+    return _outside_allowed()
 
 
 def evaluate(action, path=None, base=None):
@@ -91,8 +102,8 @@ def require(action, path=None, base=None, tool="", reason=""):
         why = f" — {reason}" if reason else ""
         raise PermissionDenied(
             f"{action}{tool_note} outside the working directory{where} is not "
-            f"allowed{why}. Write and execute inside "
-            f"{_working_root()}.")
+            f"allowed{why}. Enable 'Agent can write/execute outside the working "
+            f"directory' in Settings > Safety, or stay inside {_working_root()}.")
     return target
 
 

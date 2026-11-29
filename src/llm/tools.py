@@ -2,6 +2,7 @@
 
 import os
 import re
+import tempfile
 
 TOOLS = [
     {
@@ -88,6 +89,54 @@ TOOLS = [
                     "limit": {"type": "integer", "description": "Maximum results (default and max 100)"},
                 },
                 "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": (
+                "Write content to a file (creates it and any missing parent directories). "
+                "Relative paths resolve from the working directory; absolute paths inside "
+                "it are accepted. Writing outside the working directory is denied unless "
+                "'Agent can write/execute outside the working directory' is enabled in "
+                "Settings > Safety. An existing file MUST be read with read first (and not "
+                "changed since), otherwise the write is rejected. A UTF-8 BOM already "
+                "present in the file is preserved."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to write"},
+                    "content": {"type": "string", "description": "Content to write to the file"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": (
+                "Replace exact text in one file. Relative paths resolve from the working "
+                "directory; absolute paths inside it are accepted. Outside the working "
+                "directory it is denied unless enabled in Settings > Safety. The file must "
+                "exist and MUST be read with read first (and not changed since). oldString "
+                "must match exactly, including whitespace and indentation, and must be "
+                "unique unless replaceAll is true. The file's line endings and a UTF-8 BOM "
+                "are preserved."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to edit"},
+                    "oldString": {"type": "string", "description": "Exact text to replace"},
+                    "newString": {"type": "string", "description": "Replacement text, which must differ from oldString"},
+                    "replaceAll": {"type": "boolean", "description": "Replace all exact occurrences of oldString (default false)"},
+                },
+                "required": ["path", "oldString", "newString"],
             },
         },
     },
@@ -807,35 +856,6 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "delete_file",
-            "description": "Delete a file by type: dictionary, rule, poc, or cache.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_type": {"type": "string", "enum": ["dictionary", "rule", "poc", "cache"], "description": "Type of file to delete"},
-                    "filename": {"type": "string", "description": "The filename to delete"},
-                },
-                "required": ["file_type", "filename"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_navigation",
-            "description": "Delete a recorded navigation session by name, or 'all' to delete every recording.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "Navigation session name to delete, or 'all' to delete all navigations"},
-                },
-                "required": ["name"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "delete_shell",
             "description": "Delete a shell session by ID or all shell sessions.",
             "parameters": {
@@ -917,68 +937,6 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "poc_write",
-            "description": (
-                "Create or overwrite a proof-of-concept Python file in the pocs/ "
-                "directory. If the file already exists, you MUST read it with "
-                "read first; otherwise the write is rejected. Content may "
-                "be empty."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The filename (e.g. 'cve_2024_1234.py'). Must end with .py"},
-                    "content": {"type": "string", "description": "The full Python source code to write to the file (may be empty)."},
-                },
-                "required": ["filename", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "poc_edit",
-            "description": (
-                "Edit a POC file by exact string replacement in the pocs/ "
-                "directory. You MUST read the file with read before editing "
-                "it. If the file does not exist and old_string is empty, the "
-                "file is created; with an existing file, an empty old_string "
-                "overwrites it. Line endings are normalized and the file's "
-                "line ending is preserved. Use poc_rename to rename a POC."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The filename to edit (e.g. 'cve_2024_1234.py')"},
-                    "old_string": {"type": "string", "description": "The exact text to find and replace in the file."},
-                    "new_string": {"type": "string", "description": "The replacement text."},
-                    "replace_all": {"type": "boolean", "description": "Replace all occurrences instead of just the first (default false)."},
-                },
-                "required": ["filename", "old_string", "new_string"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "poc_rename",
-            "description": (
-                "Rename a POC file in the pocs/ directory. Both names must end "
-                "with .py and the target must not already exist."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The current POC filename (e.g. 'old.py')."},
-                    "new_filename": {"type": "string", "description": "The new POC filename (must end with .py)."},
-                },
-                "required": ["filename", "new_filename"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "poc_exec",
             "description": (
                 "Execute a POC Python script and return its output. "
@@ -993,68 +951,6 @@ TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "report_write",
-            "description": (
-                "Create or overwrite a markdown report file in the reports/ "
-                "directory. If the file already exists, you MUST read it with "
-                "read first; otherwise the write is rejected. Content "
-                "may be empty. Use only when the user requests a report."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The filename (e.g. 'recon_report.md'). Must end with .md"},
-                    "content": {"type": "string", "description": "The full markdown content to write to the report (may be empty)."},
-                },
-                "required": ["filename", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "report_edit",
-            "description": (
-                "Edit a report by exact string replacement in the reports/ "
-                "directory. You MUST read the file with read before "
-                "editing it. If the file does not exist and old_string is "
-                "empty, the file is created; with an existing file, an empty "
-                "old_string overwrites it. Line endings are normalized and the "
-                "file's line ending is preserved. Use report_rename to rename."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The filename to edit (e.g. 'recon_report.md')"},
-                    "old_string": {"type": "string", "description": "The exact text to find and replace in the file."},
-                    "new_string": {"type": "string", "description": "The replacement text."},
-                    "replace_all": {"type": "boolean", "description": "Replace all occurrences instead of just the first (default false)."},
-                },
-                "required": ["filename", "old_string", "new_string"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "report_rename",
-            "description": (
-                "Rename a report file in the reports/ directory. Both names must "
-                "end with .md and the target must not already exist."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The current report filename (e.g. 'old.md')."},
-                    "new_filename": {"type": "string", "description": "The new report filename (must end with .md)."},
-                },
-                "required": ["filename", "new_filename"],
-            },
-        },
-    }
 ]
 
 _HANDLERS = {}
@@ -1150,17 +1046,6 @@ def _bound_tool_output(output, tool_name):
 
 
 
-
-def _resolve_navigation_path(name, filename):
-    from src.elwand_paths import navigations_dir
-    root = os.path.normpath(str(navigations_dir()))
-    base = os.path.normpath(os.path.join(root, name))
-    if not base.startswith(root + os.sep):
-        return None
-    resolved = os.path.normpath(os.path.join(base, filename))
-    if not resolved.startswith(base + os.sep) and resolved != base:
-        return None
-    return resolved
 
 
 def _fmt_shell(prefix, combined):
@@ -1278,6 +1163,7 @@ def _missing_file_message(path):
 
 
 def _mark_file_read(path, ctx=None):
+    _file_mark_read(path, ctx)
     from src.elwand_paths import pocs_dir, reports_dir
     real = os.path.realpath(path)
     for base, mark in ((str(pocs_dir()), _poc_mark_read),
@@ -1289,6 +1175,169 @@ def _mark_file_read(path, ctx=None):
             except Exception:
                 pass
             break
+
+
+def _display_path(path):
+    try:
+        from src.elwand_paths import workingdirectory
+        root = os.path.realpath(str(workingdirectory()))
+        real = os.path.realpath(path)
+        if real == root or real.startswith(root + os.sep):
+            return os.path.relpath(real, root)
+    except Exception:
+        pass
+    return path
+
+
+def _atomic_write(path, data):
+    """Write bytes atomically, keeping the target's mode when it exists."""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".elwand-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = 0o644
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _convert_ending(text, ending):
+    text = text.replace("\r\n", "\n")
+    return text if ending == "\n" else text.replace("\n", "\r\n")
+
+
+def _diff_preview(old, new):
+    def lines(value, prefix):
+        parts = value.replace("\r\n", "\n").split("\n")
+        shown = [f"{prefix}{part[:240]}" for part in parts[:6]]
+        if len(parts) > len(shown):
+            shown.append(prefix + "...")
+        return shown
+
+    body = lines(old, "-") + lines(new, "+")
+    return "```diff\n" + "\n".join(body) + "\n```"
+
+
+@register("write")
+def _write(args, ctx=None):
+    raw = str(args.get("path", "") or "").strip()
+    if not raw:
+        return "Missing path."
+    content = args.get("content", "")
+    if content is None:
+        content = ""
+    if not isinstance(content, str):
+        content = str(content)
+    try:
+        from src import permissions
+        path = permissions.require("write", raw, tool="write")
+    except permissions.PermissionDenied as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error: {e}"
+    if os.path.isdir(path):
+        return f"Error: {raw} is a directory, not a file."
+    existed = os.path.isfile(path)
+    if existed:
+        status = _file_read_status(path, ctx)
+        if status == "stale":
+            return (f"File '{raw}' changed since you read it. Read it again "
+                    f"with read before overwriting it.")
+        if status != "ok":
+            return (f"File '{raw}' already exists. Read it with read before "
+                    f"overwriting it.")
+        try:
+            with open(path, "rb") as f:
+                current = f.read()
+        except OSError as e:
+            return f"Error reading {raw}: {e}"
+        if current.startswith(b"\xef\xbb\xbf") and not content.startswith("\ufeff"):
+            content = "\ufeff" + content
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        _atomic_write(path, content.encode("utf-8"))
+    except OSError as e:
+        return f"Error writing {raw}: {e}"
+    _mark_file_read(path, ctx)
+    verb = "Wrote" if existed else "Created"
+    return f"{verb} file successfully: {_display_path(path)}"
+
+
+@register("edit")
+def _edit(args, ctx=None):
+    raw = str(args.get("path", "") or "").strip()
+    if not raw:
+        return "Missing path."
+    old = args.get("oldString", args.get("old_string", ""))
+    new = args.get("newString", args.get("new_string", ""))
+    replace_all = bool(args.get("replaceAll", args.get("replace_all", False)))
+    if not isinstance(old, str) or not isinstance(new, str):
+        return "oldString and newString must be strings."
+    if old == "":
+        return "oldString must not be empty. Use write to create or overwrite a file."
+    if old == new:
+        return "No changes to apply: oldString and newString are identical."
+    try:
+        from src import permissions
+        path = permissions.require("write", raw, tool="edit")
+    except permissions.PermissionDenied as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error: {e}"
+    if not os.path.isfile(path):
+        return f"File '{raw}' not found. Use write to create it."
+    status = _file_read_status(path, ctx)
+    if status == "stale":
+        return (f"File '{raw}' changed since you read it. Read it again with "
+                f"read before editing it.")
+    if status != "ok":
+        return (f"File '{raw}' exists. Read it with read before editing it.")
+    try:
+        with open(path, "rb") as f:
+            raw_bytes = f.read()
+    except OSError as e:
+        return f"Error reading {raw}: {e}"
+    if b"\x00" in raw_bytes[:4096]:
+        return f"Cannot edit binary file: {raw}"
+    bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    try:
+        text = raw_bytes[3:].decode("utf-8") if bom else raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"File is not valid UTF-8: {raw}"
+    ending = "\r\n" if "\r\n" in text else "\n"
+    old_text = _convert_ending(old, ending)
+    new_text = _convert_ending(new, ending)
+    count = text.count(old_text)
+    if count == 0:
+        return ("Could not find oldString in the file. It must match exactly, "
+                "including whitespace and indentation.")
+    if count > 1 and not replace_all:
+        return (f"Found {count} exact matches for oldString. Provide more "
+                f"surrounding context to make it unique, or set replaceAll to true.")
+    replaced = text.replace(old_text, new_text, -1 if replace_all else 1)
+    data = replaced.encode("utf-8")
+    if bom:
+        data = b"\xef\xbb\xbf" + data
+    try:
+        _atomic_write(path, data)
+    except OSError as e:
+        return f"Error writing {raw}: {e}"
+    _mark_file_read(path, ctx)
+    replacements = count if replace_all else 1
+    return (f"Edited file successfully: {_display_path(path)}\n"
+            f"Replacements: {replacements}\n{_diff_preview(old, new)}")
 
 
 @register("add_user")
@@ -2667,7 +2716,7 @@ def _dicma_generate_users(args, ctx=None):
     full_name = args.get("full_name", "")
     if not full_name:
         return "Missing full_name."
-    out_name = args.get("output_name", "dicma_users.txt")
+    out_name = os.path.basename(str(args.get("output_name") or "")) or "dicma_users.txt"
     out_path = os.path.join(str(lst_dir()), out_name)
     dicma.LIGHT_MODE = False
     dicma.OUTPUT_FILE_BULEAN = True
@@ -2688,7 +2737,7 @@ def _dicma_find_related(args, ctx=None):
     n1 = int(args.get("n1", 50))
     n2 = int(args.get("n2", 0))
     n3 = int(args.get("n3", 0))
-    out_name = args.get("output_name", "dicma_related.txt")
+    out_name = os.path.basename(str(args.get("output_name") or "")) or "dicma_related.txt"
     out_path = os.path.join(str(lst_dir()), out_name)
     config = llm_load()
     provider = get_provider(config)
@@ -2719,7 +2768,7 @@ def _dicma_generate_passwords(args, ctx=None):
         return "Missing words."
     words = [w.strip() for w in words_str.split(",") if w.strip()]
     mode = args.get("mode", "normal")
-    out_name = args.get("output_name", "dicma_passwords.txt")
+    out_name = os.path.basename(str(args.get("output_name") or "")) or "dicma_passwords.txt"
     out_path = os.path.join(str(lst_dir()), out_name)
     light = mode == "light"
     full = mode == "full"
@@ -2738,7 +2787,7 @@ def _dicma_generate_rules(args, ctx=None):
     from src.elwand_paths import lst_dir, rules_dir
     mode = args.get("mode", "normal")
     dict_name = args.get("dictionary", "")
-    out_name = args.get("output_name", "dicma_rules.rule")
+    out_name = os.path.basename(str(args.get("output_name") or "")) or "dicma_rules.rule"
     out_path = os.path.join(str(rules_dir()), out_name)
     light = mode == "light"
     full = mode == "full"
@@ -2996,8 +3045,7 @@ def _resolve_poc_path(filename):
 
 _POC_READS = {}
 _REPORT_READS = {}
-_MAX_READ_LINE = 2000
-_MAX_READ_BYTES = 50_000
+_FILE_READS = {}
 
 
 def _poc_read_set(ctx):
@@ -3010,6 +3058,21 @@ def _report_read_set(ctx):
     if ctx is not None and hasattr(ctx, "_report_reads"):
         return ctx._report_reads
     return _REPORT_READS
+
+
+def _file_read_set(ctx):
+    if ctx is not None and hasattr(ctx, "_file_reads"):
+        return ctx._file_reads
+    return _FILE_READS
+
+
+def _file_read_status(path, ctx=None):
+    return _read_status(path, _file_read_set(ctx))
+
+
+def _file_mark_read(path, ctx=None):
+    _mark_read(path, _file_read_set(ctx))
+
 
 
 def _read_status(path, reads):
@@ -3035,55 +3098,18 @@ def _forget_read(path, reads):
     reads.pop(os.path.realpath(path), None)
 
 
-def _poc_read_status(path, ctx=None):
-    return _read_status(path, _poc_read_set(ctx))
-
 
 def _poc_mark_read(path, ctx=None):
     _mark_read(path, _poc_read_set(ctx))
 
 
-def _poc_forget(path, ctx=None):
-    _forget_read(path, _poc_read_set(ctx))
-
-
-def _report_read_status(path, ctx=None):
-    return _read_status(path, _report_read_set(ctx))
 
 
 def _report_mark_read(path, ctx=None):
     _mark_read(path, _report_read_set(ctx))
 
 
-def _report_forget(path, ctx=None):
-    _forget_read(path, _report_read_set(ctx))
 
-
-def _read_text_raw(path):
-    with open(path, "r", newline="") as f:
-        raw = f.read()
-    if "\r\n" in raw:
-        ending = "\r\n"
-    elif "\r" in raw:
-        ending = "\r"
-    else:
-        ending = "\n"
-    return raw.replace("\r\n", "\n").replace("\r", "\n"), ending
-
-
-def _poc_diagnostics(content, filename):
-    try:
-        compile(content, filename, "exec")
-    except SyntaxError as e:
-        text = e.text.rstrip("\r\n") if e.text else ""
-        detail = f"{filename}:{e.lineno}: {e.msg}"
-        if text:
-            detail += f"\n{text}"
-        return ("\n\nSyntaxError detected in this file, please fix:\n"
-                + detail)
-    except (ValueError, TypeError) as e:
-        return f"\n\nPOC validation error: {e}"
-    return ""
 
 
 
@@ -3099,61 +3125,6 @@ def _resolve_report_path(filename):
 
 
 
-@register("delete_file")
-def _delete_file(args, ctx=None):
-    from src.elwand_paths import lst_dir, rules_dir, pocs_dir, cache_dir
-    ftype = args.get("file_type", "")
-    fname = args.get("filename", "")
-    if not ftype or not fname:
-        return "Missing file_type or filename."
-    if ftype == "rule":
-        from src.elwand_paths import delete_rule
-        if delete_rule(fname):
-            return f"Rule '{fname}' deleted."
-        return (f"Rule '{fname}' not found in this session "
-                "(stock rules cannot be deleted).")
-    if ftype in ("dictionary", "dict"):
-        from src.elwand_paths import delete_lst
-        if delete_lst(fname):
-            return f"Dictionary '{fname}' deleted."
-        return (f"Dictionary '{fname}' not found in this session "
-                "(stock dictionaries cannot be deleted).")
-    if ftype == "poc":
-        base = str(pocs_dir())
-    elif ftype == "cache":
-        base = str(cache_dir())
-    else:
-        return f"Unknown file_type: {ftype}"
-    base = os.path.normpath(base)
-    path = os.path.normpath(os.path.join(base, fname))
-    if not path.startswith(base + os.sep):
-        return f"Invalid filename: {fname}"
-    if not os.path.isfile(path):
-        return f"File not found: {fname}"
-    os.remove(path)
-    if ftype == "poc":
-        _poc_forget(path, ctx)
-    return f"{ftype.capitalize()} '{fname}' deleted."
-
-
-@register("delete_navigation")
-def _delete_navigation(args, ctx=None):
-    import shutil
-    from src.elwand_paths import navigations_dir
-    name = args.get("name", "")
-    if not name:
-        return "Missing navigation name."
-    base = str(navigations_dir())
-    if name == "all":
-        if os.path.isdir(base):
-            shutil.rmtree(base)
-            os.makedirs(base, exist_ok=True)
-        return "All navigations deleted."
-    path = _resolve_navigation_path(name, "")
-    if not path or not os.path.isdir(path):
-        return f"Navigation session '{name}' not found."
-    shutil.rmtree(path)
-    return f"Navigation '{name}' deleted."
 
 
 @register("delete_shell")
@@ -3321,126 +3292,8 @@ def _shell_interrupt(args, ctx=None):
     return _fmt_shell(f"{prefix}[interrupted]", combined) if combined else f"{prefix}[interrupted] no output after Ctrl+C"
 
 
-@register("poc_write")
-def _poc_write(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    content = args.get("content", "")
-    if not filename:
-        return "Missing filename."
-    if not filename.endswith(".py"):
-        return "Filename must end with .py"
-    path = _resolve_poc_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if os.path.isfile(path):
-        status = _poc_read_status(path, ctx)
-        if status == "stale":
-            return (f"POC '{filename}' changed since you read it. Read it "
-                    f"again with read before overwriting it.")
-        if status != "ok":
-            return (f"POC '{filename}' already exists. Read it with read "
-                    f"before overwriting it.")
-    try:
-        with open(path, "w", newline="") as f:
-            f.write(content)
-    except (PermissionError, OSError) as e:
-        return f"Error writing {filename}: {e}"
-    _poc_mark_read(path, ctx)
-    return "Wrote file successfully." + _poc_diagnostics(content, filename)
 
 
-
-@register("poc_edit")
-def _poc_edit(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    old_string = args.get("old_string", "")
-    new_string = args.get("new_string", "")
-    replace_all = args.get("replace_all", False)
-    if not filename:
-        return "Missing filename."
-    if not filename.endswith(".py"):
-        return "Filename must end with .py"
-    if old_string == new_string:
-        return "No changes to apply: old_string and new_string are identical."
-    path = _resolve_poc_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        if old_string != "":
-            return (f"POC '{filename}' not found. To create it, use poc_write "
-                    f"or poc_edit with old_string=''.")
-        new_content = new_string.replace("\r\n", "\n").replace("\r", "\n")
-        try:
-            with open(path, "w", newline="") as f:
-                f.write(new_content)
-        except (PermissionError, OSError) as e:
-            return f"Error writing {filename}: {e}"
-        _poc_mark_read(path, ctx)
-        return "Edit applied successfully." + _poc_diagnostics(
-            new_content, filename)
-    status = _poc_read_status(path, ctx)
-    if status == "stale":
-        return (f"POC '{filename}' changed since you read it. Read it again "
-                f"with read before editing it.")
-    if status != "ok":
-        return (f"POC '{filename}' exists. Read it with read before "
-                f"editing it.")
-    try:
-        content, ending = _read_text_raw(path)
-    except (PermissionError, OSError, UnicodeDecodeError) as e:
-        return f"Error reading {filename}: {e}"
-    old = old_string.replace("\r\n", "\n").replace("\r", "\n")
-    new = new_string.replace("\r\n", "\n").replace("\r", "\n")
-    if old == "":
-        new_content = new
-    else:
-        occurrences = content.count(old)
-        if occurrences == 0:
-            return ("Could not find old_string in the file. It must match "
-                    "exactly, including whitespace and indentation. "
-                    "read prefixes lines with their number; do not "
-                    "include the 'N: ' prefix in old_string.")
-        if occurrences > 1 and not replace_all:
-            return (f"Found {occurrences} exact matches for old_string. "
-                    f"Provide more surrounding context to make it unique, "
-                    f"or set replace_all to true.")
-        new_content = content.replace(old, new, -1 if replace_all else 1)
-    diag = _poc_diagnostics(new_content, filename)
-    wire = new_content.replace("\n", ending) if ending != "\n" else new_content
-    try:
-        with open(path, "w", newline="") as f:
-            f.write(wire)
-    except (PermissionError, OSError) as e:
-        return f"Error writing {filename}: {e}"
-    _poc_mark_read(path, ctx)
-    return "Edit applied successfully." + diag
-
-
-@register("poc_rename")
-def _poc_rename(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    new_name = args.get("new_filename", "").strip()
-    if not filename or not new_name:
-        return "Missing filename or new_filename."
-    if not filename.endswith(".py") or not new_name.endswith(".py"):
-        return "Filenames must end with .py"
-    path = _resolve_poc_path(filename)
-    new_path = _resolve_poc_path(new_name)
-    if not path or not new_path:
-        return "Invalid filename."
-    if not os.path.isfile(path):
-        return f"POC '{filename}' not found."
-    if os.path.exists(new_path):
-        return f"A POC named '{new_name}' already exists."
-    was_read = _poc_read_status(path, ctx) == "ok"
-    try:
-        os.rename(path, new_path)
-    except (PermissionError, OSError) as e:
-        return f"Error renaming to {new_name}: {e}"
-    _poc_forget(path, ctx)
-    if was_read:
-        _poc_mark_read(new_path, ctx)
-    return f"POC '{filename}' renamed to '{new_name}'."
 
 
 @register("poc_exec")
@@ -3489,124 +3342,8 @@ def _poc_exec(args, ctx=None):
     return f"POC '{filename}' (exit {proc.returncode}):\n{output.strip()}"
 
 
-@register("report_write")
-def _report_write(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    content = args.get("content", "")
-    if not filename:
-        return "Missing filename."
-    if not filename.endswith(".md"):
-        return "Filename must end with .md"
-    path = _resolve_report_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if os.path.isfile(path):
-        status = _report_read_status(path, ctx)
-        if status == "stale":
-            return (f"Report '{filename}' changed since you read it. Read it "
-                    f"again with read before overwriting it.")
-        if status != "ok":
-            return (f"Report '{filename}' already exists. Read it with "
-                    f"read before overwriting it.")
-    try:
-        with open(path, "w", newline="") as f:
-            f.write(content)
-    except (PermissionError, OSError) as e:
-        return f"Error writing {filename}: {e}"
-    _report_mark_read(path, ctx)
-    return "Wrote file successfully."
 
 
-
-@register("report_edit")
-def _report_edit(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    old_string = args.get("old_string", "")
-    new_string = args.get("new_string", "")
-    replace_all = args.get("replace_all", False)
-    if not filename:
-        return "Missing filename."
-    if not filename.endswith(".md"):
-        return "Filename must end with .md"
-    if old_string == new_string:
-        return "No changes to apply: old_string and new_string are identical."
-    path = _resolve_report_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        if old_string != "":
-            return (f"Report '{filename}' not found. To create it, use "
-                    f"report_write or report_edit with old_string=''.")
-        new_content = new_string.replace("\r\n", "\n").replace("\r", "\n")
-        try:
-            with open(path, "w", newline="") as f:
-                f.write(new_content)
-        except (PermissionError, OSError) as e:
-            return f"Error writing {filename}: {e}"
-        _report_mark_read(path, ctx)
-        return "Edit applied successfully."
-    status = _report_read_status(path, ctx)
-    if status == "stale":
-        return (f"Report '{filename}' changed since you read it. Read it again "
-                f"with read before editing it.")
-    if status != "ok":
-        return (f"Report '{filename}' exists. Read it with read before "
-                f"editing it.")
-    try:
-        content, ending = _read_text_raw(path)
-    except (PermissionError, OSError, UnicodeDecodeError) as e:
-        return f"Error reading {filename}: {e}"
-    old = old_string.replace("\r\n", "\n").replace("\r", "\n")
-    new = new_string.replace("\r\n", "\n").replace("\r", "\n")
-    if old == "":
-        new_content = new
-    else:
-        occurrences = content.count(old)
-        if occurrences == 0:
-            return ("Could not find old_string in the file. It must match "
-                    "exactly, including whitespace and indentation. "
-                    "read prefixes lines with their number; do not "
-                    "include the 'N: ' prefix in old_string.")
-        if occurrences > 1 and not replace_all:
-            return (f"Found {occurrences} exact matches for old_string. "
-                    f"Provide more surrounding context to make it unique, "
-                    f"or set replace_all to true.")
-        new_content = content.replace(old, new, -1 if replace_all else 1)
-    wire = new_content.replace("\n", ending) if ending != "\n" else new_content
-    try:
-        with open(path, "w", newline="") as f:
-            f.write(wire)
-    except (PermissionError, OSError) as e:
-        return f"Error writing {filename}: {e}"
-    _report_mark_read(path, ctx)
-    return "Edit applied successfully."
-
-
-@register("report_rename")
-def _report_rename(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    new_name = args.get("new_filename", "").strip()
-    if not filename or not new_name:
-        return "Missing filename or new_filename."
-    if not filename.endswith(".md") or not new_name.endswith(".md"):
-        return "Filenames must end with .md"
-    path = _resolve_report_path(filename)
-    new_path = _resolve_report_path(new_name)
-    if not path or not new_path:
-        return "Invalid filename."
-    if not os.path.isfile(path):
-        return f"Report '{filename}' not found."
-    if os.path.exists(new_path):
-        return f"A report named '{new_name}' already exists."
-    was_read = _report_read_status(path, ctx) == "ok"
-    try:
-        os.rename(path, new_path)
-    except (PermissionError, OSError) as e:
-        return f"Error renaming to {new_name}: {e}"
-    _report_forget(path, ctx)
-    if was_read:
-        _report_mark_read(new_path, ctx)
-    return f"Report '{filename}' renamed to '{new_name}'."
 
 
 def _resolve_target(ctx, target):

@@ -635,6 +635,7 @@ class App(tk.Tk):
         self._llm_messages = []
         self._poc_reads = {}
         self._report_reads = {}
+        self._file_reads = {}
         self._llm_request_id = None
         self._llm_session_id = None
         self._llm_project_id = None
@@ -4955,6 +4956,7 @@ class App(tk.Tk):
         from src.llm import session
         self._poc_reads.clear()
         self._report_reads.clear()
+        self._file_reads.clear()
         try:
             session.clear()
         except Exception as e:
@@ -5188,10 +5190,12 @@ class App(tk.Tk):
                 return _one(result.split("\n", 1)[0])
             if name == "glob":
                 return f"{len(result.splitlines())} paths"
-            if name in ("poc_exec", "poc_write", "poc_edit", "poc_rename"):
+            if name == "write":
+                return "wrote file"
+            if name == "edit":
+                return _one(result.split("\n", 1)[0])
+            if name == "poc_exec":
                 return f"poc {len(result)} chars"
-            if name in ("report_write", "report_edit", "report_rename"):
-                return f"report {len(result)} chars"
             if name == "port_inspector":
                 return "inventoried"
             text = _one(result)
@@ -6926,6 +6930,8 @@ class App(tk.Tk):
                         os.remove(fp)
 
         self._poc_reads.clear()
+        self._report_reads.clear()
+        self._file_reads.clear()
         from src.tools.scanner import wifi_monitor
         wifi_monitor.clear()
 
@@ -7136,6 +7142,7 @@ class App(tk.Tk):
         self._llm_messages = []
         self._poc_reads.clear()
         self._report_reads.clear()
+        self._file_reads.clear()
         self._total_api_tokens = 0
         self._context_injected = False
         self._llm_request_id = None
