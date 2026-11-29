@@ -638,6 +638,7 @@ class App(tk.Tk):
         self._closing = False
         self._llm_running = False
         self._agent_stop_event = None
+        self._llm_client = None
         self._llm_messages = []
         self._poc_reads = {}
         self._report_reads = {}
@@ -4670,16 +4671,32 @@ class App(tk.Tk):
         self._cmd_debug(parts[1:])
         return True
 
+    def _stop_llm(self, notify=True):
+        """Interrupt the running exchange: flag, stream abort and instant UI."""
+        if self._agent_stop_event is not None:
+            self._agent_stop_event.set()
+        client = getattr(self, "_llm_client", None)
+        if client is not None:
+            try:
+                client.cancel()
+            except Exception:
+                pass
+        try:
+            self.console.stop_thinking()
+            self._update_mode_prompt()
+        except RuntimeError:
+            pass
+        if notify:
+            if self._agent_mode:
+                self.console.warning("Interrupting agent execution...")
+            elif self._consultor_mode:
+                self.console.warning("Interrupting consultor execution...")
+
     def _escape_stop_llm(self):
         """Esc with no autocomplete popup interrupts a running LLM exchange."""
         if not getattr(self, "_llm_running", False):
             return
-        if self._agent_stop_event:
-            self._agent_stop_event.set()
-        if self._agent_mode:
-            self.console.warning("Interrupting agent execution...")
-        elif self._consultor_mode:
-            self.console.warning("Interrupting consultor execution...")
+        self._stop_llm()
 
     def _consultor_handler(self, text):
         text = text.strip()
@@ -4700,9 +4717,7 @@ class App(tk.Tk):
             )
             return
         if text.lower() == "stop":
-            if self._agent_stop_event:
-                self._agent_stop_event.set()
-            self.console.warning("Interrupting consultor execution...")
+            self._stop_llm()
             return
         if text.lower() == "clear":
             self.console._cmd_clear([])
@@ -4944,6 +4959,11 @@ class App(tk.Tk):
             return None
         msgs = [m for m in data.get("messages", [])
                 if not (isinstance(m, dict) and m.get("_is_context"))]
+        try:
+            from src.llm.client import validate_messages
+            validate_messages(msgs)
+        except Exception:
+            pass
         self._llm_messages = msgs
         self._context_injected = False
         self._total_api_tokens = data.get("total_api_tokens", 0)
@@ -5042,7 +5062,17 @@ class App(tk.Tk):
                                session_id=self._llm_session(),
                                project_id=self._llm_project_id)
             self.console.after(0, lambda: self.console.warning("Compacting context..."))
-            ok = compaction.compact_messages(self._llm_messages, client, limit)
+            stop_event = (self._agent_stop_event
+                          if getattr(self, "_llm_running", False) else None)
+            if stop_event is not None and stop_event.is_set():
+                return False
+            previous_client = getattr(self, "_llm_client", None)
+            self._llm_client = client
+            try:
+                ok = compaction.compact_messages(
+                    self._llm_messages, client, limit, stop_event=stop_event)
+            finally:
+                self._llm_client = previous_client
             elapsed = (_datetime.datetime.now() - t0).total_seconds()
             if ok:
                 after = len(self._llm_messages)
@@ -5055,7 +5085,9 @@ class App(tk.Tk):
                 return True
             else:
                 _ctx_log(f"compact done ok=False before={before} elapsed={elapsed:.2f}s")
-                self.console.after(0, lambda: self.console.warning("Compaction skipped."))
+                if not (self._agent_stop_event is not None
+                        and self._agent_stop_event.is_set()):
+                    self.console.after(0, lambda: self.console.warning("Compaction skipped."))
                 return False
         except Exception as e:
             elapsed = (_datetime.datetime.now() - t0).total_seconds()
@@ -5089,9 +5121,7 @@ class App(tk.Tk):
             self._on_close()
             return
         if text.lower() == "stop":
-            if self._agent_stop_event:
-                self._agent_stop_event.set()
-            self.console.warning("Interrupting agent execution...")
+            self._stop_llm()
             return
         if text.lower() == "clear":
             self.console._cmd_clear([])
@@ -5242,11 +5272,13 @@ class App(tk.Tk):
             succeeded = False
             _ctx_log(f"agent_ask start msgs={len(self._llm_messages)} prompt_len={len(prompt)}")
             _emit, _flush = self._make_stream_emitter("#5ba3ec", self.console.agent, clean_fn=_clean)
+            client = None
             try:
                 from src.llm import LLMClient
                 client = LLMClient(purpose="agent", request_id=self._llm_request_id,
                                    session_id=self._llm_session_id,
                                    project_id=self._llm_project_id)
+                self._llm_client = client
                 _on_tool = self._make_tool_logger(stop)
                 content = client.chat_with_tools(
                     self._llm_messages, on_tool=_on_tool, tool_context=self,
@@ -5294,6 +5326,8 @@ class App(tk.Tk):
                     pass
             finally:
                 self.console.stop_thinking()
+                if getattr(self, "_llm_client", None) is client:
+                    self._llm_client = None
                 if not succeeded and not (stop is not None and stop.is_set()):
                     try:
                         safe = getattr(client, '_safe_len', msg_before)
@@ -5323,12 +5357,14 @@ class App(tk.Tk):
             self._compact_if_needed()
             succeeded = False
             _emit, _flush = self._make_stream_emitter("#e6b422", self.console.consultor)
+            client = None
             try:
                 from src.llm import LLMClient
                 from src.llm.tools import CONSULTOR_TOOLS
                 client = LLMClient(request_id=self._llm_request_id,
                                    session_id=self._llm_session_id,
                                    project_id=self._llm_project_id)
+                self._llm_client = client
                 _on_tool = self._make_tool_logger(stop)
                 content = client.chat_with_tools(
                     self._llm_messages, tool_context=self, allowed_tools=CONSULTOR_TOOLS,
@@ -5352,6 +5388,8 @@ class App(tk.Tk):
                 self._safe_after(lambda m=str(e): self.console.error(f"Consultor error: {m}"))
             finally:
                 self.console.stop_thinking()
+                if getattr(self, "_llm_client", None) is client:
+                    self._llm_client = None
                 if not succeeded:
                     try:
                         self._llm_messages.pop()
@@ -7304,6 +7342,12 @@ class App(tk.Tk):
         self._consultor_mode = False
         if self._agent_stop_event:
             self._agent_stop_event.set()
+        client = getattr(self, "_llm_client", None)
+        if client is not None:
+            try:
+                client.cancel()
+            except Exception:
+                pass
         self.console.stop_thinking()
         if self._passive_scanner:
             self._passive_scanner.stop()

@@ -25,6 +25,8 @@ DEFAULT_KEEP_TOKENS = 8_000
 SUMMARY_OUTPUT_TOKENS = 4_096
 TOOL_OUTPUT_MAX_CHARS = 2_000
 
+PROGRESS_MAX_LINES = 500
+
 SUMMARY_TEMPLATE = """Output exactly the Markdown structure inside <template> and keep the section order unchanged. Do not include the <template> tags in your response.
 <template>
 ## Goal
@@ -337,24 +339,61 @@ def _extract_query(args_str):
         return ""
 
 
+def _read_progress_log():
+    """Return the (capped) progress log text for the compaction context."""
+    try:
+        from src.elwand_paths import reports_dir
+        path = reports_dir() / "progress.md"
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = text.splitlines()
+    noun = "line" if len(lines) == 1 else "lines"
+    if len(lines) > PROGRESS_MAX_LINES:
+        total = len(lines)
+        shown = lines[-PROGRESS_MAX_LINES:]
+        header = f"[showing last {PROGRESS_MAX_LINES} of {total} progress {noun}]"
+        return header + "\n" + "\n".join(shown)
+    return "\n".join(lines)
+
+
+def _progress_message():
+    text = _read_progress_log()
+    if not text.strip():
+        return None
+    return {
+        "role": "system",
+        "content": "Session progress log (reports/progress.md):\n\n" + text,
+        "_is_progress": True,
+    }
+
+
 def compact_messages(
     messages,
     client,
     model_context_limit,
     keep_tokens=None,
     buffer=None,
+    stop_event=None,
 ):
+    if stop_event is not None and stop_event.is_set():
+        return False
     keep = keep_tokens if keep_tokens is not None else DEFAULT_KEEP_TOKENS
-    prev_idx = _find_compaction(messages)
+    # The progress block is refreshed on every compaction: never summarize or
+    # keep the previous one.
+    work = [m for m in messages if not _msg_attr(m, "_is_progress")]
+    prev_idx = _find_compaction(work)
     previous_summary = None
     previous_recent = None
     _cdbg(f"compact_msgs enter msgs={len(messages)} keep={keep} limit={model_context_limit} prev_compaction={prev_idx is not None}")
     if prev_idx is not None:
-        previous_summary = messages[prev_idx].get("content", "")
-        previous_recent = messages[prev_idx].get("_recent", "")
+        previous_summary = work[prev_idx].get("content", "")
+        previous_recent = work[prev_idx].get("_recent", "")
         _cdbg(f"compact_msgs prev_summary_len={len(previous_summary)} prev_recent_len={len(previous_recent or '')}")
 
-    head, recent, split_idx = select_messages(messages, keep)
+    head, recent, split_idx = select_messages(work, keep)
     if not head:
         _cdbg("compact_msgs skip: no head to summarize")
         return False
@@ -389,13 +428,21 @@ def compact_messages(
         _cdbg("compact_msgs skip: prompt too large for context")
         return False
 
+    if stop_event is not None and stop_event.is_set():
+        _cdbg("compact_msgs stop requested before llm")
+        return False
     _cdbg(f"compact_msgs llm_call start prompt_chars={len(summary_prompt)}")
     t0 = _time.monotonic()
     try:
-        summary = client.chat_text([
+        summary_messages = [
             {"role": "system", "content": COMPACTION_SYSTEM},
             {"role": "user", "content": summary_prompt},
-        ]) or ""
+        ]
+        if stop_event is not None and hasattr(client, "chat_text_stream"):
+            summary = client.chat_text_stream(
+                summary_messages, stop_event=stop_event) or ""
+        else:
+            summary = client.chat_text(summary_messages) or ""
         elapsed = _time.monotonic() - t0
         _cdbg(f"compact_msgs llm_done summary_len={len(summary)} elapsed={elapsed:.2f}s")
     except Exception as e:
@@ -406,8 +453,11 @@ def compact_messages(
     if not summary or not summary.strip():
         _cdbg("compact_msgs skip: empty summary from LLM")
         return False
+    if stop_event is not None and stop_event.is_set():
+        _cdbg("compact_msgs stop requested after llm; not touching messages")
+        return False
 
-    context_msgs = [m for m in messages if _msg_attr(m, "_is_context")]
+    context_msgs = [m for m in work if _msg_attr(m, "_is_context")]
     new_messages = list(context_msgs)
     new_messages.append({
         "role": "system",
@@ -415,8 +465,11 @@ def compact_messages(
         "_is_compaction": True,
         "_recent": recent,
     })
-    tail_count = len(messages[split_idx:])
-    new_messages.extend(messages[split_idx:])
+    progress = _progress_message()
+    if progress is not None:
+        new_messages.append(progress)
+    tail_count = len(work[split_idx:])
+    new_messages.extend(work[split_idx:])
 
     _cdbg(f"compact_msgs rebuild context_msgs={len(context_msgs)} tail_msgs={tail_count} total_new={len(new_messages)}")
 

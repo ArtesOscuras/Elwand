@@ -1,5 +1,6 @@
 import re as _re
 import secrets as _secrets
+import threading as _threading
 import time as _time
 from openai import OpenAI, RateLimitError, Omit
 
@@ -46,6 +47,63 @@ def _generate_opencode_id(prefix, descending=True):
     return prefix + time_hex + random_part
 
 
+def _msg_attr(msg, key, default=None):
+    if isinstance(msg, dict):
+        return msg.get(key, default)
+    return getattr(msg, key, default)
+
+
+def _tool_call_ids(msg):
+    ids = []
+    for tc in _msg_attr(msg, "tool_calls") or []:
+        tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+        if tid:
+            ids.append(tid)
+    return ids
+
+
+def validate_messages(messages):
+    """Repair tool-call history so the next request can never fail with a 400.
+
+    Every ``assistant`` message with ``tool_calls`` is paired with exactly one
+    ``tool`` result per id; orphan tool messages are dropped and missing results
+    are synthesized. Mutates ``messages`` in place and returns True if it changed.
+    """
+    changed = False
+    out = []
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        if _msg_attr(msg, "role") == "tool":
+            changed = True
+            i += 1
+            continue
+        out.append(msg)
+        ids = _tool_call_ids(msg) if _msg_attr(msg, "role") == "assistant" else []
+        if not ids:
+            i += 1
+            continue
+        i += 1
+        provided = {}
+        while i < len(messages) and _msg_attr(messages[i], "role") == "tool":
+            tid = _msg_attr(messages[i], "tool_call_id")
+            if tid in ids and tid not in provided:
+                provided[tid] = messages[i]
+            else:
+                changed = True
+            i += 1
+        for tid in ids:
+            if tid in provided:
+                out.append(provided[tid])
+            else:
+                out.append({"role": "tool", "tool_call_id": tid,
+                            "content": "Tool result missing (interrupted)."})
+                changed = True
+    if changed:
+        messages[:] = out
+    return changed
+
+
 class LLMClient:
     def __init__(self, config=None, purpose="consultor", request_id=None,
                  session_id=None, project_id=None, provider_id=None):
@@ -65,6 +123,9 @@ class LLMClient:
         self._system_prompt = config.get("prompts", {}).get("system", "")
         self._client = None
         self.last_prompt_tokens = 0
+        self._cancel_lock = _threading.Lock()
+        self._cancelled = _threading.Event()
+        self._active_stream = None
 
         if not pid or not provider:
             raise RuntimeError(
@@ -110,6 +171,33 @@ class LLMClient:
             self._session_id = None
             self._request_id = None
             self._project_id = None
+
+    def cancel(self):
+        """Abort the in-flight request immediately (safe from the UI thread)."""
+        self._cancelled.set()
+        with self._cancel_lock:
+            stream = self._active_stream
+        if stream is None:
+            return
+        try:
+            stream.close()
+        except Exception:
+            pass
+        response = getattr(stream, "response", None)
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    def _set_active_stream(self, stream):
+        with self._cancel_lock:
+            self._active_stream = stream
+
+    def _clear_active_stream(self, stream=None):
+        with self._cancel_lock:
+            if stream is None or self._active_stream is stream:
+                self._active_stream = None
 
     def _ensure_client(self):
         if self._client is None:
@@ -215,6 +303,8 @@ class LLMClient:
     def _rate_limit_retry(self, fn, stop_event=None, on_warning=None):
         last = None
         for attempt in range(_RATE_LIMIT_ATTEMPTS):
+            if self._cancelled.is_set() or (stop_event is not None and stop_event.is_set()):
+                raise RuntimeError("cancelled")
             try:
                 return fn()
             except RateLimitError as e:
@@ -234,21 +324,22 @@ class LLMClient:
                         pass
                 slept = 0.0
                 while slept < delay:
-                    if stop_event is not None and stop_event.is_set():
+                    if self._cancelled.is_set() or (stop_event is not None and stop_event.is_set()):
                         raise e
                     _time.sleep(0.25)
                     slept += 0.25
         raise last
 
     def _create_stream_attempt(self, m, messages, tools):
+        extra = {"tools": tools} if tools else {}
         try:
             return self._client.chat.completions.create(
                 model=m,
                 messages=self._messages(messages),
-                tools=tools,
                 stream=True,
                 stream_options={"include_usage": True},
                 extra_headers=self._opencode_headers(),
+                **extra,
             )
         except RateLimitError:
             raise
@@ -256,9 +347,9 @@ class LLMClient:
             return self._client.chat.completions.create(
                 model=m,
                 messages=self._messages(messages),
-                tools=tools,
                 stream=True,
                 extra_headers=self._opencode_headers(),
+                **extra,
             )
 
     def _messages(self, messages):
@@ -312,6 +403,46 @@ class LLMClient:
             )
 
         return self._rate_limit_retry(_call)
+
+    def chat_text_stream(self, messages, stop_event=None):
+        """Stream a one-shot text completion, abortable via cancel()/stop_event."""
+        self._ensure_client()
+        self._cancelled.clear()
+        m = self._model
+
+        def _stopped():
+            return self._cancelled.is_set() or bool(stop_event and stop_event.is_set())
+
+        try:
+            stream = self._rate_limit_retry(
+                lambda: self._create_stream_attempt(m, messages, None),
+                stop_event=stop_event,
+            )
+        except Exception:
+            if _stopped():
+                return ""
+            raise
+        self._set_active_stream(stream)
+        parts = []
+        try:
+            for chunk in stream:
+                if _stopped():
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    return ""
+                if getattr(chunk, "choices", None):
+                    delta = chunk.choices[0].delta
+                    if delta is not None and getattr(delta, "content", None):
+                        parts.append(delta.content)
+        except Exception:
+            if _stopped():
+                return ""
+            raise
+        finally:
+            self._clear_active_stream(stream)
+        return "".join(parts)
 
     def chat_text(self, messages, model=None, **kwargs):
         """Return the assistant text for a one-shot prompt.
@@ -383,9 +514,13 @@ class LLMClient:
         from src.llm.tools import TOOLS as _TOOLS, execute as _execute
 
         self._ensure_client()
+        self._cancelled.clear()
         m = model or self._model
         consecutive_xml_errors = 0
-        self._safe_len = len(messages) - 1
+        self._safe_len = len(messages)
+
+        def _stopped():
+            return self._cancelled.is_set() or bool(stop_event and stop_event.is_set())
 
         def _persist():
             if tool_context and hasattr(tool_context, '_save_session'):
@@ -399,53 +534,76 @@ class LLMClient:
                 stream.close()
             except Exception:
                 pass
+            response = getattr(stream, "response", None)
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
 
         while True:
-            if stop_event and stop_event.is_set():
+            if _stopped():
                 return None
-            stream = self._rate_limit_retry(
-                lambda: self._create_stream_attempt(m, messages, _TOOLS),
-                stop_event=stop_event, on_warning=on_warning,
-            )
+            # Repair the tool-call history before every request so a previous
+            # interruption can never cause an orphaned tool_calls error.
+            validate_messages(messages)
+            self._safe_len = len(messages)
+            try:
+                stream = self._rate_limit_retry(
+                    lambda: self._create_stream_attempt(m, messages, _TOOLS),
+                    stop_event=stop_event, on_warning=on_warning,
+                )
+            except Exception:
+                if _stopped():
+                    return None
+                raise
+            self._set_active_stream(stream)
             content_parts = []
             tool_calls = {}
             finish_reason = None
-            for chunk in stream:
-                if stop_event and stop_event.is_set():
-                    _abort(stream)
-                    return None
-                if getattr(chunk, 'usage', None):
-                    self.last_prompt_tokens = chunk.usage.prompt_tokens
-                    if tool_context and not getattr(tool_context, '_closing', False):
-                        tool_context._total_api_tokens = chunk.usage.prompt_tokens
-                        try:
-                            tool_context.after(0, tool_context._update_mode_prompt)
-                        except RuntimeError:
-                            pass
-                if not chunk.choices:
-                    continue
-                choice = chunk.choices[0]
-                delta = choice.delta
-                if delta is not None:
-                    if delta.content:
-                        content_parts.append(delta.content)
-                        if on_text:
+            try:
+                for chunk in stream:
+                    if _stopped():
+                        _abort(stream)
+                        return None
+                    if getattr(chunk, 'usage', None):
+                        self.last_prompt_tokens = chunk.usage.prompt_tokens
+                        if tool_context and not getattr(tool_context, '_closing', False):
+                            tool_context._total_api_tokens = chunk.usage.prompt_tokens
                             try:
-                                on_text(delta.content)
+                                tool_context.after(0, tool_context._update_mode_prompt)
                             except RuntimeError:
                                 pass
-                    if delta.tool_calls:
-                        for tc in delta.tool_calls:
-                            acc = tool_calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
-                            if tc.id:
-                                acc["id"] = tc.id
-                            if tc.function is not None:
-                                if tc.function.name:
-                                    acc["name"] += tc.function.name
-                                if tc.function.arguments:
-                                    acc["arguments"] += tc.function.arguments
-                if choice.finish_reason:
-                    finish_reason = choice.finish_reason
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    delta = choice.delta
+                    if delta is not None:
+                        if delta.content:
+                            content_parts.append(delta.content)
+                            if on_text:
+                                try:
+                                    on_text(delta.content)
+                                except RuntimeError:
+                                    pass
+                        if delta.tool_calls:
+                            for tc in delta.tool_calls:
+                                acc = tool_calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                                if tc.id:
+                                    acc["id"] = tc.id
+                                if tc.function is not None:
+                                    if tc.function.name:
+                                        acc["name"] += tc.function.name
+                                    if tc.function.arguments:
+                                        acc["arguments"] += tc.function.arguments
+                    if choice.finish_reason:
+                        finish_reason = choice.finish_reason
+            except Exception:
+                if _stopped():
+                    return None
+                raise
+            finally:
+                self._clear_active_stream(stream)
 
             content = "".join(content_parts)
             if on_flush:
@@ -455,7 +613,7 @@ class LLMClient:
                     pass
 
             if finish_reason == "tool_calls" and tool_calls:
-                if stop_event and stop_event.is_set():
+                if _stopped():
                     return None
                 consecutive_xml_errors = 0
                 tool_calls_list = [
@@ -469,33 +627,42 @@ class LLMClient:
                     }
                     for i in sorted(tool_calls)
                 ]
+                boundary = len(messages)
                 messages.append({
                     "role": "assistant",
                     "content": content or None,
                     "tool_calls": tool_calls_list,
                 })
                 _persist()
-                for i in sorted(tool_calls):
-                    tc = tool_calls[i]
-                    args = {}
-                    try:
-                        import json
-                        args = json.loads(tc["arguments"])
-                    except Exception:
-                        pass
-                    if allowed_tools is None or tc["name"] in allowed_tools:
-                        result = _execute(tc["name"], args, tool_context)
-                    else:
-                        result = f"Tool '{tc['name']}' is not available in consultor mode (read-only tools only)."
-                    if on_tool:
-                        on_tool(tc["name"], args, result)
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": result,
-                    })
-                    _persist()
+                try:
+                    for i in sorted(tool_calls):
+                        tc = tool_calls[i]
+                        args = {}
+                        try:
+                            import json
+                            args = json.loads(tc["arguments"])
+                        except Exception:
+                            pass
+                        if allowed_tools is None or tc["name"] in allowed_tools:
+                            result = _execute(tc["name"], args, tool_context)
+                        else:
+                            result = f"Tool '{tc['name']}' is not available in consultor mode (read-only tools only)."
+                        if on_tool:
+                            on_tool(tc["name"], args, result)
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": result,
+                        })
+                        _persist()
+                except Exception:
+                    # Never leave an assistant tool_calls message without its
+                    # results: roll the whole batch back to a valid boundary.
+                    del messages[boundary:]
+                    raise
                 self._safe_len = len(messages)
+                if _stopped():
+                    return None
                 if tool_context and hasattr(tool_context, '_compact_if_needed'):
                     try:
                         if tool_context._compact_if_needed():

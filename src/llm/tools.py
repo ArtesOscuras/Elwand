@@ -1169,16 +1169,26 @@ def _bash(args, ctx=None):
 
     reader = threading.Thread(target=_reader, daemon=True)
     reader.start()
+    stop_event = getattr(ctx, "_agent_stop_event", None) if ctx is not None else None
     timed_out = False
+    interrupted = False
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            interrupted = True
+            _kill_bash_group(proc)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _kill_bash_group(proc)
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
     try:
-        proc.wait(timeout=timeout_ms / 1000.0)
+        proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_bash_group(proc)
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
+        pass
     reader.join(timeout=5)
 
     total = state["total"]
@@ -1216,6 +1226,8 @@ def _bash(args, ctx=None):
 
     if not text.strip():
         text = "(no output)"
+    if interrupted:
+        notes.append("[interrupted by user]")
     if timed_out:
         notes.append(f"[command timed out after {timeout_ms} ms]")
     code = proc.returncode

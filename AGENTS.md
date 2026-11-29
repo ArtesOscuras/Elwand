@@ -83,6 +83,7 @@ App-wide shortcuts are registered in **one place**: `App._bind_global_shortcuts(
 | `F11` / `Cmd+Ctrl+F` (macOS) | Toggle fullscreen |
 | `Ctrl/Command+W` | Close the topmost dialog (`_close_active_dialog`) — no-op if none is open |
 | `Ctrl/Command+Q` | Quit the whole application (`_quit_app` → `_on_close`) |
+| `Esc` (console, no autocomplete popup) | Interrupt the running agent/consultor exchange (`_stop_llm`) |
 
 `_close_active_dialog` finds the open dialog via `grab_current()` (falling back to the focused widget's toplevel) and closes it by **invoking its `WM_DELETE_WINDOW` protocol handler** (so per-dialog cleanup runs), falling back to `destroy()` when none is set. When adding a new global shortcut, add it to `_bind_global_shortcuts()` (not scattered `bind` calls) and bind both `Control` and `Command`.
 
@@ -1060,6 +1061,37 @@ def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None,
 - `allowed_tools` — a `set` of tool names allowed to execute; `None` = all (agent). In consultor mode this is `CONSULTOR_TOOLS`; non-allowed tools return a "not available in consultor mode" string (the tool schemas are still sent so context stays equivalent).
 - `tool_context` — passed through to tool handlers. In agent/consultor mode this is the `App` instance.
 
+### Interruption (Esc / `stop`) — safe hard abort
+
+`Esc` (console) and `stop` (agent/consultor) call `App._stop_llm()`: it sets the
+turn's `_agent_stop_event`, calls `LLMClient.cancel()` on the active client (closes
+the streaming response from the UI thread so a blocking `for chunk in stream`
+unblocks immediately), stops the spinner/restores the prompt right away and prints
+"Interrupting ...". `_llm_running` stays True until the worker unwinds, so a new
+turn cannot overlap.
+
+Context safety (the reason cancellation never corrupts the history):
+
+* **Nothing is written while streaming** — content and tool-call deltas are
+  accumulated locally; the assistant message is only appended after the stream ends.
+* **Closing the stream mid-read** makes `chat_with_tools` catch the exception,
+  check `_cancelled`/`stop_event` and return `None` **without mutating messages**.
+* **Tool batches are atomic**: `boundary = len(messages)` is recorded, the assistant
+  message is appended, and exactly one `tool` result is appended per `tool_call_id`
+  (tools after a stop return `"Tool '<name>' cancelled (agent stop requested)."` via
+  `execute()`). Any unexpected exception truncates `messages[boundary:]`.
+* **`validate_messages(messages)`** runs before every request (and when loading
+  `session.json`): it drops orphan `tool` messages and synthesizes
+  `"Tool result missing (interrupted)."` for any `tool_call_id` without a result, so
+  a later request can never fail with OpenAI's orphaned `tool_calls` 400.
+* **`bash` is interruptible**: it polls `ctx._agent_stop_event` every 100 ms while the
+  process runs, kills the process group on stop and returns the partial output plus
+  `[interrupted by user]` (a normal tool result, keeping the batch valid).
+* **Compaction is interruptible**: `compact_messages(..., stop_event=...)` streams the
+  summary via `LLMClient.chat_text_stream()`, aborts on stop and returns `False`
+  without touching `messages`; the app exposes the compaction client as the active
+  `_llm_client` so `cancel()` reaches it.
+
 ### Tool Definitions (`src/llm/tools.py`)
 
 Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` variable. Each entry follows the `{"type": "function", "function": {...}}` format with `name`, `description`, and `parameters` (JSON Schema).
@@ -1321,6 +1353,7 @@ Elwand automatically manages LLM context to prevent overflow during long agent o
 - Subsequent compactions update the existing summary (anchored incremental summarization)
 - Limits summary output to 4,096 tokens (`SUMMARY_OUTPUT_TOKENS`)
 - Manual compaction available via `compact` command in Agent and Consultor modes (forces compaction regardless of overflow)
+- **Progress log injection:** after the compaction summary, `compact_messages` appends a `system` message with `_is_progress: True` containing `workingdirectory/reports/progress.md` (the **last 500 lines**, with a `[showing last 500 of N progress lines]` header when truncated; no byte cap — 500 lines are fine in a 1M window). The previous `_is_progress` message is filtered out before summarizing and before keeping the tail, so the block is refreshed on every compaction instead of duplicated. Empty/missing progress → no block. `serialize_messages` preserves `_is_progress`, so a resumed session keeps the last snapshot until the next compaction.
 
 **Compaction Summary Template** (sections preserved across all compactions):
 ```
