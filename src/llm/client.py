@@ -1,7 +1,9 @@
 import re as _re
 import secrets as _secrets
+import socket as _socket
 import threading as _threading
 import time as _time
+import types as _types
 from openai import OpenAI, RateLimitError, Omit
 
 from src.llm import op_big_pickle
@@ -104,6 +106,63 @@ def validate_messages(messages):
     return changed
 
 
+def _find_sockets(obj, max_depth=10, limit=8):
+    """Best-effort list of the sockets reachable from ``obj``.
+
+    httpx/httpcore keep the network socket several wrappers deep; walking the
+    instance attributes is version-independent enough for cancellation.
+    """
+    found = []
+    seen = set()
+
+    def walk(node, depth):
+        if len(found) >= limit or depth < 0:
+            return
+        if isinstance(node, _socket.socket):
+            found.append(node)
+            return
+        if isinstance(node, (str, bytes, bytearray, int, float, bool, type(None))):
+            return
+        if isinstance(node, (type, _types.ModuleType)) or callable(node):
+            return
+        ident = id(node)
+        if ident in seen:
+            return
+        seen.add(ident)
+        try:
+            attrs = vars(node)
+        except TypeError:
+            return
+        for value in list(attrs.values()):
+            if isinstance(value, (list, tuple, set, frozenset)):
+                for item in list(value)[:10]:
+                    walk(item, depth - 1)
+            elif isinstance(value, dict):
+                for item in list(value.values())[:10]:
+                    walk(item, depth - 1)
+            else:
+                walk(value, depth - 1)
+
+    try:
+        walk(obj, max_depth)
+    except Exception:
+        pass
+    return found
+
+
+def _close_stream_quietly(stream):
+    try:
+        stream.close()
+    except Exception:
+        pass
+    response = getattr(stream, "response", None)
+    if response is not None:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
 class LLMClient:
     def __init__(self, config=None, purpose="consultor", request_id=None,
                  session_id=None, project_id=None, provider_id=None):
@@ -173,22 +232,30 @@ class LLMClient:
             self._project_id = None
 
     def cancel(self):
-        """Abort the in-flight request immediately (safe from the UI thread)."""
+        """Abort the in-flight request immediately (safe from the UI thread).
+
+        A thread blocked in ``socket.recv()`` is **not** woken by closing the
+        response from another thread (the fd stays alive until the interrupted
+        call returns), so the worker would hang forever in the stream loop.
+        ``shutdown()`` does wake it, so the socket is shut down first; the
+        response is then closed in a helper thread because ``close()`` can wait
+        on the transport and must never freeze Tk.
+        """
         self._cancelled.set()
         with self._cancel_lock:
             stream = self._active_stream
         if stream is None:
             return
-        try:
-            stream.close()
-        except Exception:
-            pass
-        response = getattr(stream, "response", None)
-        if response is not None:
+        socks = _find_sockets(getattr(stream, "response", None) or stream)
+        if not socks:
+            socks = _find_sockets(getattr(self, "_client", None))
+        for sock in socks:
             try:
-                response.close()
-            except Exception:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except OSError:
                 pass
+        _threading.Thread(target=_close_stream_quietly, args=(stream,),
+                          daemon=True).start()
 
     def _set_active_stream(self, stream):
         with self._cancel_lock:

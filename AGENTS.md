@@ -1076,11 +1076,25 @@ def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None,
 ### Interruption (Esc / `stop`) — safe hard abort
 
 `Esc` (console) and `stop` (agent/consultor) call `App._stop_llm()`: it sets the
-turn's `_agent_stop_event`, calls `LLMClient.cancel()` on the active client (closes
-the streaming response from the UI thread so a blocking `for chunk in stream`
-unblocks immediately), stops the spinner/restores the prompt right away and prints
-"Interrupting ...". `_llm_running` stays True until the worker unwinds, so a new
-turn cannot overlap.
+turn's `_agent_stop_event`, calls `LLMClient.cancel()` on the active client, stops
+the spinner/restores the prompt right away and prints "Interrupting ...".
+`_llm_running` stays True until the worker unwinds, so a new turn cannot overlap;
+when it does unwind the app prints "Agent stopped."/"Consultor stopped." and (if
+the queue is not empty) starts the next queued prompt.
+
+**Why `cancel()` must shut the socket down (not just close the response):** a
+worker blocked in `socket.recv()` inside `for chunk in stream` is **not** woken when
+another thread calls `stream.close()` — the file descriptor stays alive until the
+interrupted call returns, so the worker hung forever (spinner stopped, the tool
+loop never ended, `_llm_running` stayed True and no new prompt could run). Tk
+could also freeze if the close itself waited on the transport. `cancel()` now:
+sets `_cancelled`, finds the underlying `socket.socket` reachable from
+`stream.response` (`_find_sockets`, a bounded attribute walk that also covers the
+`op-big-pickle` utls client), calls `shutdown(SHUT_RDWR)` on it (which **does**
+wake the blocked `recv()`), and closes the response in a short-lived daemon thread
+so the UI thread never blocks. The read then raises `APIConnectionError`,
+`chat_with_tools` sees `_cancelled` and returns `None` without touching the
+messages.
 
 Context safety (the reason cancellation never corrupts the history):
 
