@@ -633,6 +633,7 @@ class App(tk.Tk):
         self._llm_running = False
         self._agent_stop_event = None
         self._llm_client = None
+        self._prompt_queue = []
         self._llm_messages = []
         self._poc_reads = {}
         self._report_reads = {}
@@ -1000,6 +1001,8 @@ class App(tk.Tk):
         self.console.set_arg2_provider("set", "session", self._autocomplete_session_names)
         self.console.register_command("debug", self._cmd_debug, "Debug utilities")
         self.console.set_subcommands("debug", ["ctx_screenshot", "rotate_opencode_headers"])
+        # Mode-only command (agent/consultor): arg-1 autocomplete for the queue.
+        self.console.set_subcommands("queue", ["clear", "drop"])
         self.console.register_command("exit", self._cmd_exit, "Close the application")
 
         self.console.set_system_handler(self._run_system)
@@ -4646,8 +4649,8 @@ class App(tk.Tk):
         self.console.set_mode_handler(self._consultor_handler, "Consultor", "#e6b422",
             commands={"exit": "Quit Elwand", "stop": "Interrupt execution",
                       "reset": "Clear conversation and cache", "compact": "Compact context",
-                      "clear": "Clear the console", "menu": "Show help",
-                      "debug": "Debug utilities"})
+                      "clear": "Clear the console", "queue": "Manage queued prompts",
+                      "menu": "Show help", "debug": "Debug utilities"})
         self._update_mode_prompt()
 
     def _maybe_debug_command(self, text):
@@ -4692,6 +4695,92 @@ class App(tk.Tk):
             return
         self._stop_llm()
 
+    # ─── Prompt queue ────────────────────────────────────────
+    #
+    # Prompts typed while a turn is running are queued (serial, one at a time)
+    # instead of rejected. Esc/stop aborts only the current turn; the queue
+    # survives and drains when the worker finishes. Each entry remembers the
+    # mode it was enqueued from, so it runs with that handler even if the user
+    # cycled modes meanwhile.
+
+    @staticmethod
+    def _queue_preview(item, limit=120):
+        text = " ".join(str(item.get("text", "")).split())
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    def _queue_prompt(self, text, mode):
+        if getattr(self, "_closing", False):
+            return
+        self._prompt_queue.append({"text": text, "mode": mode})
+        self.console.info(f"Queued ({len(self._prompt_queue)} waiting).")
+
+    def _drain_prompt_queue(self):
+        """Start the next queued prompt if no turn is running."""
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_llm_running", False) or not self._prompt_queue:
+            return
+        item = self._prompt_queue.pop(0)
+        mode = item.get("mode", "agent")
+        self.console.info(
+            f"Running queued {mode} prompt "
+            f"({len(self._prompt_queue)} waiting).")
+        if mode == "consultor":
+            self._consultor_ask(item["text"])
+        else:
+            self._agent_ask(item["text"])
+
+    def _show_queue(self):
+        if not self._prompt_queue:
+            self.console.body("Queue is empty.")
+            return
+        self.console.body(f"{len(self._prompt_queue)} queued prompt(s):")
+        for i, item in enumerate(self._prompt_queue, 1):
+            self.console.body(
+                f"  {i}. [{item.get('mode', 'agent')}] {self._queue_preview(item)}")
+
+    def _cmd_queue(self, text):
+        """Handle `queue`, `queue clear` and `queue drop <n>`.
+
+        Returns True when the text was a queue command, False otherwise so a
+        real prompt that merely starts with the word is still sent to the model.
+        """
+        parts = text.split()
+        if not parts or parts[0].lower() != "queue":
+            return False
+        sub = parts[1].lower() if len(parts) > 1 else ""
+        if not sub:
+            self._show_queue()
+            return True
+        if sub not in ("clear", "drop"):
+            # Not a queue subcommand: treat it as a normal prompt.
+            return False
+        if sub == "clear":
+            count = len(self._prompt_queue)
+            self._prompt_queue.clear()
+            if count:
+                self.console.body(f"Queue cleared ({count} dropped).")
+            else:
+                self.console.body("Queue is already empty.")
+            return True
+        if sub == "drop":
+            if len(parts) < 3:
+                self.console.error("Usage: queue drop <n>")
+                return True
+            try:
+                index = int(parts[2])
+            except ValueError:
+                self.console.error("Usage: queue drop <n>")
+                return True
+            if index < 1 or index > len(self._prompt_queue):
+                self.console.error(f"No queued prompt #{index}.")
+                return True
+            item = self._prompt_queue.pop(index - 1)
+            self.console.body(f"Dropped #{index}: {self._queue_preview(item)}")
+            return True
+        self.console.error("Usage: queue | queue clear | queue drop <n>")
+        return True
+
     def _consultor_handler(self, text):
         text = text.strip()
         if text.lower() == "exit" or not text:
@@ -4704,6 +4793,7 @@ class App(tk.Tk):
                 "  stop    - Interrupt the current consultor execution\n"
                 "  reset   - Clear conversation history, clear cache, start fresh\n"
                 "  compact - Manually compact the conversation context\n"
+                "  queue   - Manage prompts queued while busy (queue clear | queue drop <n>)\n"
                 "  clear   - Clear the console display\n"
                 "  menu    - Show this help\n"
                 "  debug   - Debug utilities (rotate_opencode_headers)\n\n"
@@ -4717,6 +4807,7 @@ class App(tk.Tk):
             self.console._cmd_clear([])
             return
         if text.lower() == "reset":
+            self._prompt_queue.clear()
             self._llm_messages = []
             self._llm_request_id = None
             self._llm_session_id = None
@@ -4737,6 +4828,8 @@ class App(tk.Tk):
                 self._save_session()
                 self.console.stop_thinking()
             threading.Thread(target=_compact, daemon=True).start()
+            return
+        if self._cmd_queue(text):
             return
         if self._maybe_debug_command(text):
             return
@@ -5105,8 +5198,8 @@ class App(tk.Tk):
         self.console.set_mode_handler(self._agent_handler, "Agent", "#5ba3ec",
             commands={"exit": "Quit Elwand", "stop": "Interrupt execution",
                       "reset": "Clear conversation and cache", "compact": "Compact context",
-                      "clear": "Clear the console", "menu": "Show help",
-                      "debug": "Debug utilities"})
+                      "clear": "Clear the console", "queue": "Manage queued prompts",
+                      "menu": "Show help", "debug": "Debug utilities"})
         self._update_mode_prompt()
 
     def _agent_handler(self, text):
@@ -5121,6 +5214,7 @@ class App(tk.Tk):
             self.console._cmd_clear([])
             return
         if text.lower() == "reset":
+            self._prompt_queue.clear()
             self._llm_messages = []
             self._llm_request_id = None
             self._llm_session_id = None
@@ -5140,6 +5234,7 @@ class App(tk.Tk):
                 "  stop    - Interrupt the current agent execution\n"
                 "  reset   - Clear conversation history, clear cache, start fresh\n"
                 "  compact - Manually compact the conversation context\n"
+                "  queue   - Manage prompts queued while busy (queue clear | queue drop <n>)\n"
                 "  clear   - Clear the console display\n"
                 "  menu    - Show this help\n"
                 "  debug   - Debug utilities (rotate_opencode_headers)"
@@ -5153,6 +5248,8 @@ class App(tk.Tk):
                 self._save_session()
                 self.console.stop_thinking()
             threading.Thread(target=_compact, daemon=True).start()
+            return
+        if self._cmd_queue(text):
             return
         if self._maybe_debug_command(text):
             return
@@ -5253,7 +5350,7 @@ class App(tk.Tk):
     def _agent_ask(self, prompt):
         import threading, re
         if getattr(self, '_llm_running', False):
-            self.console.warning("Still processing the previous request. Use 'stop' to interrupt first.")
+            self._queue_prompt(prompt, "agent")
             return
         self._llm_running = True
         self._agent_stop_event = threading.Event()
@@ -5339,12 +5436,13 @@ class App(tk.Tk):
                         pass
                 self._save_session()
                 self._llm_running = False
+                self._safe_after(self._drain_prompt_queue)
         threading.Thread(target=_run, daemon=True).start()
 
     def _consultor_ask(self, prompt):
         import threading
         if getattr(self, '_llm_running', False):
-            self.console.warning("Still processing the previous request. Use 'stop' to interrupt first.")
+            self._queue_prompt(prompt, "consultor")
             return
         self._llm_running = True
         self._agent_stop_event = threading.Event()
@@ -5401,6 +5499,7 @@ class App(tk.Tk):
                         pass
                 self._save_session()
                 self._llm_running = False
+                self._safe_after(self._drain_prompt_queue)
         threading.Thread(target=_run, daemon=True).start()
 
     def _build_model_context(self):
@@ -7191,6 +7290,7 @@ class App(tk.Tk):
             self._restore_session_mode()
             return False
 
+        self._prompt_queue.clear()
         self._llm_messages = []
         self._poc_reads.clear()
         self._report_reads.clear()
@@ -7342,6 +7442,7 @@ class App(tk.Tk):
     def _on_close(self):
         self._save_session()
         self._closing = True
+        self._prompt_queue.clear()
         self._agent_mode = False
         self._consultor_mode = False
         if self._agent_stop_event:

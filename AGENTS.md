@@ -996,7 +996,7 @@ For all other providers (ollama, custom), the behavior is unchanged — no heade
 * **Consultor / Agent modes** are entered via the **Tab mode cycle** (Normal → Consultor → Agent). The old `consultor`/`agent` console commands were removed, and there is no one-shot `<mode> <prompt>` form anymore.
   * **Consultor** turns the prompt yellow (`Consultor>`); all input is sent to the LLM, which may call only read-only tools (`chat_with_tools(allowed_tools=CONSULTOR_TOOLS)`).
   * **Agent** turns the prompt blue (`Agent>`) with full tool access.
-  * Both modes accept the same inline commands: `exit`, `stop`, `reset`, `compact`, `clear`, `menu`, and `debug`.
+  * Both modes accept the same inline commands: `exit`, `stop`, `reset`, `compact`, `queue`, `clear`, `menu`, and `debug`.
 * `settings` — opens LLM configuration dialog.
 
 **`set` command (Elwand> prompt):** `set provider` alone prints the active provider and the available ones; `set provider <name>` switches the active provider, ensuring `active_models[<name>]` is set (defaults to the provider's first model) and persisting `llm.json`. The arg-2 popup lists every configured provider, marking the active one with a leading `*` (registered via `console.set_arg2_provider("set", "provider", App._autocomplete_providers)`; handler `App._cmd_set` → `_cmd_set_providers`). `set session <id|name>` switches the active work session (arg-2 autocomplete by custom name; handler `_cmd_set_session`).
@@ -1482,6 +1482,7 @@ self._consultor_mode = False
 self._closing = False         # set in _on_close; guards worker-thread work during shutdown
 self._llm_running = False     # guards against concurrent agent/consultor exchanges
 self._agent_stop_event = None
+self._prompt_queue = []       # prompts typed while a turn runs ({"text", "mode"})
 self._llm_messages = []        # shared conversation history (agent + consultor)
 self._llm_request_id = None    # opencode per-turn request id (msg_)
 self._llm_session_id = None    # opencode session id (ses_, stable + persisted)
@@ -1505,7 +1506,7 @@ def _agent_handler(self, text):
     if text.strip().lower() == "stop":
         self._agent_stop_event.set()
         return
-    # reset / compact / clear / menu / debug are handled here too
+    # reset / compact / queue / clear / menu / debug are handled here too
     self._agent_ask(text)
 
 # Core request — runs in daemon thread, dispatches to main via _safe_after()
@@ -1566,6 +1567,35 @@ The `reset` command clears `_llm_messages`, resets `_context_injected = False` a
 
 This mechanism is **shared** between agent and consultor modes via the shared `self._llm_messages` list.
 
+### Prompt Queue (`src/gui/app.py`)
+
+Prompts typed while a turn is running are **queued** instead of rejected
+(opencode behaviour). Queueing is serial: one turn runs at a time and the next
+queued prompt starts when the current worker finishes.
+
+* State: `App._prompt_queue`, a list of `{"text", "mode"}` on the main thread.
+  No counter is shown in the prompt label.
+* `_agent_ask` / `_consultor_ask` enqueue when `_llm_running` is already True
+  (`_queue_prompt(text, mode)`) and print `Queued (N waiting).`; the input is
+  never blocked while a turn streams (only compaction blocks it).
+* Each `_run` `finally` sets `_llm_running = False` and schedules
+  `_safe_after(self._drain_prompt_queue)`. `_drain_prompt_queue()` returns
+  immediately while `_closing`/`_llm_running`, otherwise pops the first entry,
+  prints `Running queued <mode> prompt (N waiting).` and calls the handler of the
+  **mode captured at enqueue time** (`_agent_ask` / `_consultor_ask`), so a queued
+  agent prompt still runs as agent after the user cycled to consultor.
+* `Esc`/`stop` abort only the current turn (`_stop_llm`); the queue **survives**
+  and drains when the worker unwinds. Requests typed while closing are dropped
+  (`_queue_prompt` checks `_closing`).
+* The queue is cleared by `reset`, by a session switch (`_switch_to_session`,
+  before reloading the session) and by `_on_close`.
+* Console command (intercepted in both mode handlers before the prompt reaches
+  the model, via `_cmd_queue`): `queue` lists the pending prompts as
+  ` 1. [agent] <preview>`; `queue clear` drops all; `queue drop <n>` drops one
+  (1-based). Any other word after `queue` is treated as a normal prompt (so
+  "queue the job for tomorrow" still reaches the model). `queue` is in both
+  handlers' `commands` dicts and in their `menu` text.
+
 ### Agent vs Consultor Comparison
 
 | Feature | **Agent** mode | **Consultor** mode |
@@ -1579,7 +1609,7 @@ This mechanism is **shared** between agent and consultor modes via the shared `s
 | Shared history | Yes (`self._llm_messages`) | Yes (`self._llm_messages`) |
 | Context % display | Yes (`Agent (45%)>`) | Yes (`Consultor (45%)>`) |
 | Spinner while processing | Yes | Yes |
-| Commands | `exit`, `stop`, `reset`, `compact`, `clear`, `menu`, `debug` | `exit`, `stop`, `reset`, `compact`, `clear`, `menu`, `debug` |
+| Commands | `exit`, `stop`, `reset`, `compact`, `queue`, `clear`, `menu`, `debug` | `exit`, `stop`, `reset`, `compact`, `queue`, `clear`, `menu`, `debug` |
 | Tab mode cycle | Cycles without interrupting agent | Cycles without interrupting consultor |
 
 ### Console Tool Logging
