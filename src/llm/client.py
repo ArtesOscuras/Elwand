@@ -424,6 +424,18 @@ class LLMClient:
         system_prompt = self._system_prompt
         if self._provider_id == op_big_pickle.PROVIDER_ID:
             system_prompt = op_big_pickle.apply_env(system_prompt)
+        skills_block = ""
+        try:
+            if (self._purpose in ("agent", "consultor")
+                    and not any(_msg_attr(m, "role") == "system"
+                                for m in messages)):
+                from src.llm import skills as _skills
+                skills_block = _skills.render_prompt()
+        except Exception:
+            skills_block = ""
+        if skills_block:
+            system_prompt = ((system_prompt or "").rstrip()
+                             + "\n\n" + skills_block).strip()
         if system_prompt:
             result.append(
                 {"role": "system", "content": system_prompt})

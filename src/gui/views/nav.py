@@ -8,7 +8,7 @@ _ORDER = [
     ("Machines", "machines"),
     ("Domains", "domains"),
     ("Inventory", "inventory"),
-    ("Shells", "shells"),
+    ("Skills", "skills"),
     ("Process", "process"),
     ("Services", "services"),
 ]

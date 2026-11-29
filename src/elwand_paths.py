@@ -180,6 +180,10 @@ def models_catalog_file() -> Path:
 def stock_lst_dir() -> Path:
     return _PKG / "lst"
 
+def skills_dir() -> Path:
+    """Bundled skills (categorised), shipped with the package."""
+    return _PKG / "skills"
+
 def stock_rules_dir() -> Path:
     return _PKG / "rules"
 

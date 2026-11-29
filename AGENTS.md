@@ -475,6 +475,99 @@ General rules:
 
 ---
 
+## Skills (`src/skills/`, `src/llm/skills.py`, `src/gui/views/skills.py`)
+
+Bundled, **categorised** guidance injected into the system prompt (on-demand
+loading via a tool is planned for later; for now enabled skills are always
+injected).
+
+**Layout** (package data next to `lst/` and `rules/`, shipped in the wheel and
+sdist via `pyproject.toml` package-data `skills/*`, `skills/*/*`,
+`skills/*/*/*` and `MANIFEST.in`):
+
+```
+src/skills/
+  README.md
+  web/
+    _category.md          (optional: name / order)
+    web-surface/SKILL.md  (folder form)
+    api-auth.md           (flat form)
+  active-directory/
+    ad-enum/SKILL.md
+```
+
+`elwand_paths.skills_dir()` → `_PKG/skills`; `ELWAND_SKILLS_DIR` overrides it
+(tests/dev). Each `SKILL.md` may start with a tiny frontmatter block (`name`,
+`description`; any other key is ignored — activation is **not** read from the
+file); the parser is a 10-line regex, **no YAML dependency**. Missing `name`
+falls back to the folder/file name, missing `description` to the first
+non-heading line. Categories are the first-level folders; `_category.md` can
+set the display `name` and numeric `order` (otherwise the slug is Title Cased
+and categories are alphabetical). `src/skills/README.md` documents the format
+for users adding skills.
+
+**Activation** — per skill, persisted in `settings.json` as
+`skills: {"web/web-surface": true, ...}`. **All skills start disabled** (missing
+→ off; frontmatter does not enable anything). They are toggled from the
+**Skills view** (see below); `src/llm/skills.py::set_enabled` writes the setting
+immediately, so the next request picks it up without restarting.
+`is_enabled` / `is_enabled_key` expose the state; no master switch.
+
+**Prompt injection** — `LLMClient._messages()` appends `render_prompt()` to the
+first system message for `agent`/`consultor` purposes, **unless the caller
+already supplied a `system` message** (compaction does, so summaries do not get
+skills). `render_prompt()` returns `""` when no skill is enabled, so nothing is
+added by default; otherwise the block is stable (cacheable prefix):
+
+```
+## Skills (apply when relevant)
+
+### Web
+
+#### web-surface — description
+Path: /.../src/skills/web/web-surface
+
+<body>
+```
+
+Limits: 24 KB per skill and 96 KB total (truncated with a marker). Discovery is
+cached by the skills tree mtime/size signature for 3 s (`_cache`) so a request
+does not re-read unchanged files.
+
+**Skills view** (`src/gui/views/skills.py`, view name `skills`, nav **Skills**;
+`Shells` moved to `InventoryView` to make room, action `shells`, icon
+`shells.png`). Unlike the other views it is not a flat list: it renders the
+category tree (`Web`, `Active Directory`, …) with one row per skill
+(`poc.png` icon as a placeholder, name, `ON`/`OFF` switch, description) in a
+single `Text` widget with **78 px left/right padding** and **`wrap=WORD`**
+(long descriptions are not truncated: they soft-wrap, and the wrapped lines
+indent under the name via the `row` tag's `lmargin2`). Clicking the name or the
+switch toggles the skill and persists it (`skills.set_enabled`); the state is
+green/grey, hover underlines, and the view polls every 2 s so new files appear
+without restarting. Empty state names the skills directory. Reachable from the
+navbar and `view skills` (`view` arg-1 autocomplete includes `skills`).
+
+Console: **`set skill <category> <skill>`** toggles a skill and prints
+`Skill enabled` in green or `Skill disabled` in red. `set skill` alone lists the
+categories with their enabled/total count, `set skill <category>` lists that
+category's skills in green/red, and a full key (`set skill web/web-surface`) or a
+unique skill name are also accepted. Exact-name duplicates inside a category
+report `Ambiguous skill` with the candidate keys. The arg-2 popup lists the
+**categories** (`App._autocomplete_skill_categories`) and the arg-3 popup lists
+that category's **skills with green = enabled / red = disabled**
+(`App._autocomplete_skills_in_category`, substring filtering via
+`set_arg3_filter_contains`). Arg-2/arg-3 providers may return
+`(display, insert, color)` 3-tuples and `Console._show_arg2_popup` /
+`Console._show_arg3_popup` apply the colour per listbox item, including
+`selectforeground` so the selected row keeps its green/red (2-tuples stay
+white). Skill rows also get a `●`/`○` prefix so the state is readable even when
+the colour is hard to tell. The Skills view refreshes immediately after a
+toggle (and polls every 2 s anyway).
+
+**Future** — inject only the index (category → name + description) and add a
+`use_skill(category, name)` tool that returns the body on demand; the file
+format stays the same.
+
 ## Domains, Directories & HTTP/HTTPS Protocol (`src/machines/*_db.py`, `src/gui/views/*_detail.py`)
 
 Each domain records the **protocol** it serves over (`http`/`https`). Scheme helpers live in `src/webscheme.py`: `HTTPS_PORTS`, `scheme_for_port(port)`, and `detect_scheme(host)` (probes HTTPS then HTTP via `urlopen`, ignores certificates, 5s timeout; returns `"https"`/`"http"`/`None`).
@@ -569,11 +662,12 @@ Opening the fuzzer fills the directory-tab URL with the target's real protocol i
 
 ## Settings Persistence (`src/settings.py`)
 
-User preferences (console font size, view zoom level) are persisted to `~/.local/share/elwand/settings.json`.
+User preferences are persisted to `~/.local/share/elwand/settings.json`.
 
 * `load()` / `save()` — read/write JSON with thread-safe I/O.
 * `get(key, default)` / `set(key, value)` — access in-memory dict, thread-safe.
 * Settings are loaded once at startup (`App.__init__`) and saved on every font/zoom change and on graceful shutdown (`_on_close`).
+* Keys in use: `console_font_size`, `view_scale`, `console_markdown`, `recurrent_prompt` (`{enabled, text}`), `skills` (**per-skill enabled map**, e.g. `{"web/web-surface": true}`; missing = disabled), `agent_default_shell_access`, `agent_write_exec_outside`, `record_bash_http`, and the `ui_scale`/`dpi` overrides read by `windowing`.
 
 ---
 
@@ -901,7 +995,7 @@ DICMA is Elwand's wordlist/rule generator, **owned by ArtesOscuras and fully int
 
 ## Process View & Process Registry (`src/gui/views/process.py`, `src/process_registry.py`)
 
-The **Process** view (`ProcessView`, nav name `process`) lists the tools Elwand is running in background threads. It sits in the nav bar between **Shells** and **Services** and is display-only (no stop action; use the `stop <tool>` console commands). It is reachable via the nav bar or `view process`. Listeners (mDNS/revershell) and the WiFi monitor stay in **Services** and are intentionally NOT shown here.
+The **Process** view (`ProcessView`, nav name `process`) lists the tools Elwand is running in background threads. It sits in the nav bar between **Skills** and **Services** and is display-only (no stop action; use the `stop <tool>` console commands). **Shells** now lives in the Inventory view. It is reachable via the nav bar or `view process`. Listeners (mDNS/revershell) and the WiFi monitor stay in **Services** and are intentionally NOT shown here.
 
 **`stop` autocomplete is dynamic:** `set_subcommands("stop", App._stop_targets)` filters the arg-1 popup to the tools/services currently running (listeners, scanner, fuzzer, bruteforce, webrecorder, tcp/udp scan, port-inspector, hashcat); `Console.set_subcommands` accepts a zero-arg callable for this. `whatweb`/`bannergrab` are not offered because the `stop` handler does not actually stop them.
 
@@ -1059,7 +1153,7 @@ For all other providers (ollama, custom), the behavior is unchanged — no heade
   * Both modes accept the same inline commands: `exit`, `stop`, `reset`, `compact`, `queue`, `clear`, `menu`, and `debug`.
 * `settings` — opens LLM configuration dialog.
 
-**`set` command (Elwand> prompt):** `set provider` alone prints the active provider and the available ones; `set provider <name>` switches the active provider, ensuring `active_models[<name>]` is set (defaults to the provider's first model) and persisting `llm.json`. The arg-2 popup lists every configured provider, marking the active one with a leading `*` (registered via `console.set_arg2_provider("set", "provider", App._autocomplete_providers)`; handler `App._cmd_set` → `_cmd_set_providers`). `set session <id|name>` switches the active work session (arg-2 autocomplete by custom name; handler `_cmd_set_session`).
+**`set` command (Elwand> prompt):** `set provider` alone prints the active provider and the available ones; `set provider <name>` switches the active provider, ensuring `active_models[<name>]` is set (defaults to the provider's first model) and persisting `llm.json`. The arg-2 popup lists every configured provider, marking the active one with a leading `*` (registered via `console.set_arg2_provider("set", "provider", App._autocomplete_providers)`; handler `App._cmd_set` → `_cmd_set_providers`). `set session <id|name>` switches the active work session (arg-2 autocomplete by custom name; handler `_cmd_set_session`). `set skill <category> <skill>` toggles a bundled skill (see Skills): `set skill` lists the categories, `set skill <category>` lists its skills in green/red, and the arg-2/arg-3 popups show categories then coloured skills (handler `_cmd_set_skill`).
 
 **Provider management (Elwand> prompt):**
 * `add provider` — opens the provider editor dialog in "new" mode (`open_provider_dialog(parent, config, refresh_cb, is_new=True)`); on save it persists `llm.json` and prints a console confirmation via the refresh callback.

@@ -1399,15 +1399,21 @@ class Console(tk.Frame):
                     raw_items = provider(arg2_text)
                     normalized = []
                     for it in raw_items:
+                        color = None
                         if isinstance(it, tuple):
-                            d, i = it
+                            if len(it) >= 3:
+                                d, i, color = it[0], it[1], it[2]
+                            else:
+                                d, i = it
                         else:
                             d, i = it, it
                         if (cmd_prefix, parts[1]) in self._arg2_contains:
                             if not arg2_text or arg2_text in d:
-                                normalized.append((d, i))
+                                normalized.append((d, i, color) if color
+                                                  else (d, i))
                         elif i.startswith(arg2_text) or any(self._matches_word(arg2_text, w) for w in d.split()):
-                            normalized.append((d, i))
+                            normalized.append((d, i, color) if color
+                                              else (d, i))
                     if normalized:
                         self._show_arg2_popup(normalized)
                     else:
@@ -1425,18 +1431,25 @@ class Console(tk.Frame):
                         normalized3 = []
                         hint3 = None
                         for it in raw3:
+                            color = None
                             if isinstance(it, tuple):
-                                d, i = it
+                                if len(it) >= 3:
+                                    d, i, color = it[0], it[1], it[2]
+                                else:
+                                    d, i = it
                             else:
                                 d, i = it, it
                             if (cmd_prefix, parts[1]) in self._arg3_contains:
                                 if not arg3_text or arg3_text in d or not i:
                                     if not i:
                                         hint3 = (d, i)
+                                    elif color:
+                                        normalized3.append((d, i, color))
                                     else:
                                         normalized3.append((d, i))
                             elif i.startswith(arg3_text) or any(self._matches_word(arg3_text, w) for w in d.split()):
-                                normalized3.append((d, i))
+                                normalized3.append((d, i, color) if color
+                                                  else (d, i))
                         if not normalized3 and hint3:
                             normalized3 = [hint3]
                         if normalized3:
@@ -1665,12 +1678,18 @@ class Console(tk.Frame):
         if not self._arg_popup:
             return
         normalized = []
+        colors = []
         for it in items:
+            color = None
             if isinstance(it, tuple):
-                display, insert = it
+                if len(it) >= 3:
+                    display, insert, color = it[0], it[1], it[2]
+                else:
+                    display, insert = it
             else:
                 display, insert = it, it
             normalized.append((display, insert))
+            colors.append(color)
 
         displays = [d for d, _ in normalized]
 
@@ -1688,8 +1707,10 @@ class Console(tk.Frame):
         if self._arg2_popup:
             lb = self._arg2_listbox
             lb.delete(0, tk.END)
-            for d in displays:
+            for idx, d in enumerate(displays):
                 lb.insert(tk.END, f"  {d}")
+                fg = colors[idx] or "#FFFFFF"
+                lb.itemconfig(idx, foreground=fg, selectforeground=fg)
             lb.selection_set(0)
             lb.activate(0)
             lb.configure(width=longest + 3)
@@ -1706,8 +1727,10 @@ class Console(tk.Frame):
                             width=longest + 3, borderwidth=0,
                             highlightthickness=0, activestyle="none", exportselection=False)
             lb.pack(fill=tk.BOTH, expand=True)
-            for d in displays:
+            for idx, d in enumerate(displays):
                 lb.insert(tk.END, f"  {d}")
+                fg = colors[idx] or "#FFFFFF"
+                lb.itemconfig(idx, foreground=fg, selectforeground=fg)
             lb.selection_set(0)
             lb.activate(0)
             lb.bind("<ButtonRelease-1>", lambda e: self._on_arg2_click())
@@ -1747,12 +1770,18 @@ class Console(tk.Frame):
         if not self._arg2_popup:
             return
         normalized = []
+        colors = []
         for it in items:
+            color = None
             if isinstance(it, tuple):
-                display, insert = it
+                if len(it) >= 3:
+                    display, insert, color = it[0], it[1], it[2]
+                else:
+                    display, insert = it
             else:
                 display, insert = it, it
             normalized.append((display, insert))
+            colors.append(color)
 
         displays = [d for d, _ in normalized]
 
@@ -1770,8 +1799,10 @@ class Console(tk.Frame):
         if self._arg3_popup:
             lb = self._arg3_listbox
             lb.delete(0, tk.END)
-            for d in displays:
+            for idx, d in enumerate(displays):
                 lb.insert(tk.END, f"  {d}")
+                fg = colors[idx] or "#FFFFFF"
+                lb.itemconfig(idx, foreground=fg, selectforeground=fg)
             lb.selection_set(0)
             lb.activate(0)
             lb.configure(width=longest + 3)
@@ -1788,8 +1819,10 @@ class Console(tk.Frame):
                             width=longest + 3, borderwidth=0,
                             highlightthickness=0, activestyle="none", exportselection=False)
             lb.pack(fill=tk.BOTH, expand=True)
-            for d in displays:
+            for idx, d in enumerate(displays):
                 lb.insert(tk.END, f"  {d}")
+                fg = colors[idx] or "#FFFFFF"
+                lb.itemconfig(idx, foreground=fg, selectforeground=fg)
             lb.selection_set(0)
             lb.activate(0)
             lb.bind("<ButtonRelease-1>", lambda e: self._on_arg3_click())

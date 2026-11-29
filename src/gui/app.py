@@ -14,7 +14,7 @@ from . import windowing
 from . import theme
 from .console import Console
 from .visualizer import Visualizer
-from .views import SessionView, WifiView, NetworkView, DomainListView, NavigationsListView, CredentialListView, UsersView, PasswordsView, HashListView, ShellListView, ToolsView, InventoryView, PeopleView, ProcessView, ServicesView, DictionarysView, RulesView, PocsView, ReportsView, ReportView, HandshakesView
+from .views import SessionView, WifiView, NetworkView, DomainListView, NavigationsListView, CredentialListView, UsersView, PasswordsView, HashListView, ShellListView, ToolsView, InventoryView, PeopleView, ProcessView, ServicesView, DictionarysView, RulesView, PocsView, SkillsView, ReportsView, ReportView, HandshakesView
 from .dialogs import ScanDialog
 from src import settings as elwand_settings
 from src.machines import store, start_autosave as start_machines_autosave, stop_autosave as stop_machines_autosave
@@ -972,12 +972,15 @@ class App(tk.Tk):
         handshakes_view = HandshakesView(self.visualizer)
         self.visualizer.register_view("handshakes", handshakes_view)
 
+        skills_view = SkillsView(self.visualizer)
+        self.visualizer.register_view("skills", skills_view)
+
     def _register_commands(self):
         self.console.set_mode_cycle_callback(self._cycle_mode)
         self.console.set_escape_stop_callback(self._escape_stop_llm)
         self.console.set_clear_callback(self._save_session)
         self.console.register_command("view", self._cmd_view, "Switch or list views")
-        self.console.set_subcommands("view", ["list", "session", "wifi", "tools", "inventory", "machine", "domain", "shell", "credential", "hash", "user", "passwords", "people", "navigation", "process", "services", "dictionary", "rule", "poc", "report", "handshake"])
+        self.console.set_subcommands("view", ["list", "session", "wifi", "tools", "inventory", "machine", "domain", "shell", "credential", "hash", "user", "passwords", "people", "navigation", "process", "services", "skills", "dictionary", "rule", "poc", "report", "handshake"])
         self.console.register_command("use", self._cmd_use, "Use a tool")
         self.console.set_subcommands("use", ["scanner", "port-inspector", "fuzzer", "webrecorder", "nslookup", "ping", "tcpscan", "udpscan", "bannergrab", "whatweb", "bruteforce", "hashcat", "dicma", "wifioperator"])
         self.console.register_command("connect", self._cmd_connect, "Connect via FTP/SFTP/SSH/WinRM")
@@ -996,9 +999,14 @@ class App(tk.Tk):
         self.console.register_command("init", self._cmd_init, "Re-run initialization checks")
         self.console.register_command("settings", self._cmd_settings, "Open settings dialog")
         self.console.register_command("set", self._cmd_set, "Adjust settings")
-        self.console.set_subcommands("set", ["provider", "session"])
+        self.console.set_subcommands("set", ["provider", "session", "skill"])
         self.console.set_arg2_provider("set", "provider", self._autocomplete_providers)
         self.console.set_arg2_provider("set", "session", self._autocomplete_session_names)
+        self.console.set_arg2_provider("set", "skill",
+                                        self._autocomplete_skill_categories)
+        self.console.set_arg3_provider("set", "skill",
+                                        self._autocomplete_skills_in_category)
+        self.console.set_arg3_filter_contains("set", "skill")
         self.console.register_command("debug", self._cmd_debug, "Debug utilities")
         self.console.set_subcommands("debug", ["ctx_screenshot", "rotate_opencode_headers"])
         # Mode-only command (agent/consultor): arg-1 autocomplete for the queue.
@@ -1802,7 +1810,8 @@ class App(tk.Tk):
                 self._cmd_view_wifi(rest)
             else:
                 self.visualizer.activate_view("wifi")
-        elif sub in ("tools", "passwords", "inventory", "process", "services"):
+        elif sub in ("tools", "passwords", "inventory", "process", "services",
+                     "skills"):
             self.visualizer.activate_view(sub)
         elif sub == "dictionary":
             if rest:
@@ -4505,61 +4514,143 @@ class App(tk.Tk):
 
     def _cmd_set(self, args):
         if not args:
-            self.console.body("Usage: set provider <provider> | set session <id|name>")
+            self.console.body(
+                "Usage: set provider <provider> | set session <id|name> | "
+                "set skill <category> <skill>")
             return
         sub = args[0].lower()
         if sub == "provider":
             self._cmd_set_providers(args[1:])
         elif sub == "session":
             self._cmd_set_session(args[1:])
+        elif sub == "skill":
+            self._cmd_set_skill(args[1:])
         else:
             self.console.error(f"Unknown set target: {sub}.")
 
-    def _cmd_set_providers(self, args):
-        from src.llm import config as llm_config
-        cfg = llm_config.load()
-        providers = list(cfg.get("providers", {}).keys())
-        current = cfg.get("active_provider", "")
-        if not args:
-            self.console.info(
-                f"Active provider: {current or '(none)'}\n"
-                f"Available: {', '.join(providers) or '(none)'}\n"
-                f"Usage: set provider <provider>")
+    def _cmd_set_skill(self, args):
+        """Toggle a skill: `set skill <category> <skill>` (green = on, red = off)."""
+        from src.llm import skills as skills_mod
+        items = skills_mod.discover()
+        if not items:
+            self.console.info("No skills found.")
             return
-        target = args[0].lower()
-        match = next((p for p in providers if p.lower() == target), None)
-        if not match:
-            self.console.error(
-                f"Unknown provider: {args[0]}. Available: {', '.join(providers)}")
-            return
-        if match == current:
-            self.console.info(f"Provider is already '{match}'.")
-            return
-        cfg["active_provider"] = match
-        am = cfg.setdefault("active_models", {})
-        if not am.get(match):
-            models = cfg.get("providers", {}).get(match, {}).get("models", [])
-            if models:
-                am[match] = models[0]
-        llm_config.save(cfg)
-        self.console.success(
-            f"Active provider set to '{match}' "
-            f"(model: {llm_config.get_active_model(cfg)}).")
+        slugs = []
+        for skill in items:
+            if skill["category"] not in slugs:
+                slugs.append(skill["category"])
 
-    def _cmd_set_session(self, args):
-        ref = " ".join(args).strip()
-        if not ref:
-            self.console.body("Usage: set session <id|name>")
-            return
-        sid = self._resolve_session_id(ref)
-        if not sid:
-            self.console.error(f"Session not found: {ref}")
-            return
-        before = sessions.get_active_id()
-        if self._switch_to_session(sid) and sid != before:
-            meta = sessions.read_meta(sid)
+        if not args:
             self.console.body(
-                f"Switched to session {meta.get('name') or sid}")
+                "Usage: set skill <category> <skill> (toggles it)")
+            for slug in slugs:
+                count = sum(1 for s in items if s["category"] == slug)
+                enabled = sum(1 for s in items
+                              if s["category"] == slug and skills_mod.is_enabled(s))
+                self.console.body(f"  {slug}  ({enabled}/{count} enabled)")
+            return
+
+        if len(args) == 1 and "/" in args[0]:
+            # Convenience: a full key like web/web-surface.
+            ref = args[0]
+            match = next((s for s in items
+                          if s["key"].lower() == ref.lower()), None)
+            if match is None:
+                self.console.error(f"Skill not found: {ref}")
+                return
+            self._toggle_skill(match)
+            return
+
+        category = args[0].lower()
+        if category not in slugs:
+            if len(args) == 1:
+                # No category match: accept a unique skill name across all.
+                by_name = [s for s in items
+                           if s["name"].lower() == category]
+                if len(by_name) == 1:
+                    self._toggle_skill(by_name[0])
+                    return
+                if len(by_name) > 1:
+                    self.console.error(
+                        "Ambiguous skill: " + ", ".join(s["key"] for s in by_name))
+                    return
+            self.console.error(
+                f"Unknown category: {args[0]}. Available: {', '.join(slugs)}")
+            return
+
+        in_category = [s for s in items if s["category"] == category]
+        if len(args) == 1:
+            self.console.body(
+                f"Usage: set skill {category} <skill> (toggles it)")
+            for skill in in_category:
+                color = ("#00cc66" if skills_mod.is_enabled(skill)
+                         else "#f44747")
+                self.console.write(f"  {skill['name']}\n", color=color)
+            return
+
+        ref = " ".join(args[1:]).strip()
+        exact = [s for s in in_category
+                 if s["name"].lower() == ref.lower()
+                 or s["key"].lower() == ref.lower()]
+        match = None
+        if len(exact) == 1:
+            match = exact[0]
+        elif len(exact) > 1:
+            self.console.error(
+                "Ambiguous skill: " + ", ".join(s["key"] for s in exact))
+            return
+        if match is None:
+            by_prefix = [s for s in in_category
+                         if s["name"].lower().startswith(ref.lower())]
+            if len(by_prefix) == 1:
+                match = by_prefix[0]
+            elif len(by_prefix) > 1:
+                self.console.error(
+                    "Ambiguous skill: " + ", ".join(s["key"] for s in by_prefix))
+                return
+        if match is None:
+            self.console.error(f"Skill not found: {category}/{ref}")
+            return
+        self._toggle_skill(match)
+
+    def _toggle_skill(self, skill):
+        from src.llm import skills as skills_mod
+        enabled = skills_mod.is_enabled(skill)
+        skills_mod.set_enabled(skill["key"], not enabled)
+        if enabled:
+            self.console.error(f"Skill disabled: {skill['key']}")
+        else:
+            self.console.success(f"Skill enabled: {skill['key']}")
+        try:
+            view = self.visualizer.get_view("skills")
+            if view is not None:
+                view.refresh()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _autocomplete_skill_categories(prefix):
+        from src.llm import skills as skills_mod
+        slugs = []
+        for skill in skills_mod.discover():
+            slug = skill["category"]
+            if slug not in slugs:
+                slugs.append(slug)
+        return [(slug, slug) for slug in slugs]
+
+    @staticmethod
+    def _autocomplete_skills_in_category(prefix, category):
+        from src.llm import skills as skills_mod
+        category = (category or "").strip().lower()
+        results = []
+        for skill in skills_mod.discover():
+            if skill["category"] != category:
+                continue
+            enabled = skills_mod.is_enabled(skill)
+            color = "#00cc66" if enabled else "#f44747"
+            dot = "\u25cf " if enabled else "\u25cb "
+            results.append((dot + skill["name"], skill["name"], color))
+        return results
 
     def _cmd_debug(self, args):
         if not args:
