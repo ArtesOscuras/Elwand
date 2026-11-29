@@ -2,21 +2,21 @@
 
 **Your AI-Powered Security Workbench**
 
-Elwand is a Python-based penetration-testing workbench that combines a graphical interface with an embedded interactive console. It is designed for security professionals and learners who want reconnaissance, target inventory, shell access, evidence collection and AI-assisted analysis in one session-based workspace.
+Elwand is a Python-based penetration-testing workbench that combines a graphical interface with an embedded interactive console. It is designed for security professionals and learners who want reconnaissance, target inventory, shell access, browser navigation recording and AI-assisted analysis in one session-based workspace.
 
 > Elwand is intended for authorized security testing only. Use it exclusively against systems you own or have explicit permission to assess.
 
 ## Features
 
 - **Unified GUI and console** — graphical views show the data Elwand has collected, while the embedded console drives the underlying operations.
-- **Work sessions** — each engagement is an isolated workspace with its own machines, domains, inventory, evidence, reports, dictionaries and AI conversation.
+- **Work sessions** — each engagement is an isolated workspace with its own machines, domains, inventory, navigations, reports, dictionaries and AI conversation.
 - **Reconnaissance and enumeration** — network discovery, TCP/UDP port scanning, service and banner identification, DNS lookups, WhatWeb and host inspection.
 - **Web assessment** — directory, virtual-host and DNS fuzzing, web recording, HTTP fetching and optional anti-bot challenge handling.
 - **Target inventory** — machines, domains, users, credentials, passwords, hashes, tickets, people and shell sessions stored locally.
 - **Shells** — reverse-shell listener plus SSH, SFTP, FTP and WinRM sessions, with a raw VT terminal for full-screen applications.
 - **WiFi assessment** — monitor-mode capture, probe and handshake collection, channel control and injection on supported adapters. Linux supports monitor mode and injection; macOS supports built-in capture plus RT2800 USB adapters for capture and injection.
 - **Cracking and wordlists** — Hashcat integration for background cracking and DICMA for generating wordlists and rules.
-- **Evidence and reporting** — structured evidence collection, Markdown reports and Python proof-of-concept scripts with an editor and runner.
+- **Navigations and reporting** — structured browser navigation recording, Markdown reports and Python proof-of-concept scripts with an editor and runner.
 - **AI assistance** — Consultor mode for read-only analysis and Agent mode with tool calling over Elwand's inventory and operations. Works with opencode, Ollama and other OpenAI-compatible providers.
 - **Local-first data** — no external database server is required; session data is stored under `~/.local/share/elwand/`.
 
@@ -60,7 +60,7 @@ In the console, `Tab` cycles between Normal, Consultor and Agent modes, and `hel
 
 ## Data and Sessions
 
-By default, Elwand stores its data in `~/.local/share/elwand/`. Each work session has its own directory, including databases, credentials, evidence, handshakes, POCs, reports, dictionaries, rules and AI conversation state.
+By default, Elwand stores its data in `~/.local/share/elwand/`. Each work session has its own directory, including databases, credentials, navigations, handshakes, POCs, reports, dictionaries, rules and AI conversation state.
 
 Set `ELWAND_HOME` to use a different runtime root.
 

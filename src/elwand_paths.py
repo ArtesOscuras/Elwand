@@ -111,8 +111,8 @@ def databases_dir() -> Path:
 def credentials_dir() -> Path:
     return _session_path("credentials")
 
-def evidence_dir() -> Path:
-    return _session_path("evidence")
+def navigations_dir() -> Path:
+    return _session_path("navigations")
 
 def handshakes_dir() -> Path:
     return _session_path("handshakes")

@@ -4,6 +4,32 @@ from src.elwand_paths import settings_file as _settings_dir
 
 _LLM_CONFIG_FILE = os.path.join(os.path.dirname(str(_settings_dir())), "llm.json")
 
+# Short definition of navigation recordings, shared by the default prompt and
+# the migration that patches prompts saved before the rename.
+_NAVIGATIONS_PROMPT = (
+    "Navigations:\n"
+    "- A navigation is a recording of a browsing session captured by Elwand's "
+    "Webrecorder (CDP): session.json holds the target, browser, timestamps, page "
+    "navigations, TLS certificates and security state, and WebSocket/EventSource "
+    "summaries; each HTTP request gets a numbered directory with request.json "
+    "(method, URL, resource type, headers, cookies, initiator, sent body), "
+    "response.json (status, headers, cookies, timing, connection and TLS details) "
+    "and the response body with its real extension. events.jsonl is the raw CDP "
+    "event log, and websockets/ + eventsource/ hold .jsonl streams. Shell "
+    "recordings from a terminal are stored as navigation sessions too "
+    "(shell_output.txt).\n"
+    "- check_navigations lists sessions and their files (metadata only); "
+    "read_navigation reads one file with offset/limit or regex. These are "
+    "recorded artifacts, not live pages: use webfetch for live content.\n\n"
+)
+
+# Tool names removed by renames, patched in prompts saved by older versions.
+_RENAMED_TOOLS = (
+    ("check_evidences", "check_navigations"),
+    ("read_evidence", "read_navigation"),
+    ("delete_evidence", "delete_navigation"),
+)
+
 _DEFAULTS = {
     "providers": {
         "op-big-pickle": {
@@ -79,7 +105,7 @@ _DEFAULTS = {
             "Elwand's native tools instead.\n"
             "- Data: check_status (see all machines, domains, and counts), check_machine, "
             "check_domain, check_inventory, check_hash, check_shells, "
-            "check_evidences, read_evidence, check_fuzz_results (query inventory); add/delete users, "
+            "check_navigations, read_navigation, check_fuzz_results (query inventory); add/delete users, "
             "machines, domains, subdomains, credentials, hashes, passwords, people.\n"
             "- Network: list_interfaces, scan_interface, scan_ip, stop_scan, "
             "port_scan(tcp|udp) (returns common ports immediately then continues full "
@@ -159,7 +185,8 @@ _DEFAULTS = {
             "- Report markdown usage recommended.\n"
             "- Read a report with report_read before overwriting or editing it.\n"
             "- report_read numbers lines as 'N: content'; do not include the 'N: ' prefix in report_edit old_string/new_string.\n"
-            "- Use report_rename to rename a report."
+            "- Use report_rename to rename a report.\n\n"
+            + _NAVIGATIONS_PROMPT
         ),
         "investigate_interests": (
             "Research the interests of the person described below. "
@@ -225,13 +252,22 @@ def load():
     # defaults above.
     sys_prompt = prompts.get("system", "")
     if sys_prompt and "decorative and NOT functional" not in sys_prompt:
-        prompts["system"] = (
+        sys_prompt = (
             sys_prompt.rstrip()
             + "\n\n- NOTE: the tools bash and read appear at the top of the tool "
               "list for compatibility only. They are decorative and NOT functional "
               "in Elwand — never call them. If invoked, they return an error. "
               "Always use Elwand's native tools instead.\n"
         )
+    if sys_prompt:
+        updated = sys_prompt
+        for old_name, new_name in _RENAMED_TOOLS:
+            updated = updated.replace(old_name, new_name)
+        if "Navigations:" not in updated:
+            updated = updated.rstrip() + "\n\n" + _NAVIGATIONS_PROMPT
+        sys_prompt = updated
+    if sys_prompt:
+        prompts["system"] = sys_prompt
     data["prompts"] = prompts
     return data
 

@@ -170,7 +170,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "check_status",
-            "description": "Show current Elwand state: all machines, domains, and inventory counts (users, credentials, hashes, shells, evidence).",
+            "description": "Show current Elwand state: all machines, domains, and inventory counts (users, credentials, hashes, shells, recorded navigation sessions).",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -208,11 +208,19 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "check_evidences",
+            "name": "check_navigations",
             "description": (
-                "List evidence sessions with metadata, filenames, and request directories "
-                "(no file contents). Without 'name': lists sessions (paginated). With 'name': "
-                "lists that session's files and request dirs (paginated)."
+                "List recorded navigation sessions (metadata only — use read_navigation for "
+                "file contents). A navigation session is a browsing session captured by "
+                "Elwand's Webrecorder: session.json holds the target, browser, timestamps, "
+                "page navigations, TLS certificates/security state, and WebSocket/EventSource "
+                "summaries; each HTTP request gets a numbered directory with request.json "
+                "(method, URL, resource type, headers, cookies, initiator, sent body), "
+                "response.json (status, headers, cookies, timing, connection and TLS details) "
+                "and the response body with its real extension. Shell recordings from a "
+                "terminal are stored as navigation sessions too (session.json + "
+                "shell_output.txt). Without 'name': list sessions (paginated). With 'name': "
+                "list that session's files and request directories (paginated)."
             ),
             "parameters": {
                 "type": "object",
@@ -789,16 +797,22 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "read_evidence",
+            "name": "read_navigation",
             "description": (
-                "Read a specific file from an evidence session (session.json, request.json, "
-                "response.json, body.html). Use offset/limit to paginate, or regex with "
-                "context_before/context_after to search. List sessions with check_evidences."
+                "Read one file from a recorded navigation session (these are recorded "
+                "artifacts, not live pages — use webfetch for live content). Readable files: "
+                "session.json (recording metadata), events.jsonl (raw CDP event log), "
+                "NNNN_METHOD_<path>/request.json, .../response.json, the response body "
+                "(body.html, body.json, body.js, body.png, body.bin...), shell_output.txt, "
+                "websockets/<id>.jsonl and eventsource/<id>.jsonl. Use offset/limit to page "
+                "through long files, or regex with context_before/context_after to search. "
+                "Binary bodies are reported (size/name) instead of decoded. List sessions "
+                "with check_navigations."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Evidence session name (from check_evidences)"},
+                    "name": {"type": "string", "description": "Navigation session name (from check_navigations)"},
                     "filename": {"type": "string", "description": "Relative file path within the session, e.g. 'session.json' or '0001_GET_root/request.json'"},
                     "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default 1). Ignored if regex is set."},
                     "limit": {"type": "integer", "description": "Max lines to read (default 200). Ignored if regex is set."},
@@ -828,12 +842,12 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "delete_evidence",
-            "description": "Delete an evidence session by name or all evidence.",
+            "name": "delete_navigation",
+            "description": "Delete a recorded navigation session by name, or 'all' to delete every recording.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Evidence session name to delete, or 'all' to delete all evidence"},
+                    "name": {"type": "string", "description": "Navigation session name to delete, or 'all' to delete all navigations"},
                 },
                 "required": ["name"],
             },
@@ -1117,7 +1131,7 @@ _HANDLERS = {}
 
 CONSULTOR_TOOLS = frozenset({
     "check_status", "check_machine", "check_domain", "check_inventory",
-    "check_hash", "check_shells", "check_evidences", "read_evidence", "check_fuzz_results",
+    "check_hash", "check_shells", "check_navigations", "read_navigation", "check_fuzz_results",
     "webfetch", "websearch", "list_repo",
     "read_cache", "list_files", "poc_read", "report_read",
     "nslookup", "list_interfaces", "ping",
@@ -1160,14 +1174,14 @@ TOOL_BYTE_LIMITS = {
     "websearch": 8000,
     "webfetch": 3000,
     "read_cache": 6000,
-    "read_evidence": 6000,
+    "read_navigation": 6000,
     "poc_read": 64 * 1024,
     "report_read": 64 * 1024,
 }
 TOOL_LINE_LIMITS = {
     "webfetch": 60,
     "read_cache": 200,
-    "read_evidence": 200,
+    "read_navigation": 200,
     "poc_read": 2200,
     "report_read": 2200,
 }
@@ -1209,6 +1223,48 @@ def _bound_tool_output(output, tool_name):
     return preview
 
 
+_NAV_LARGE_FILE = 4 * 1024 * 1024
+_NAV_MAX_REGEX_FILE = 32 * 1024 * 1024
+
+
+def _read_text_window(path, label, args, default_limit=200, byte_budget=5500):
+    """Stream a window of a large text file without loading it into memory."""
+    offset = int(args.get("offset", 1))
+    limit = int(args.get("limit", default_limit)) or default_limit
+    if offset < 1:
+        offset = 1
+    if limit < 1:
+        limit = default_limit
+    out = []
+    used = 0
+    seen = 0
+    hit_budget = False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                seen += 1
+                if seen < offset:
+                    continue
+                if len(out) >= limit:
+                    break
+                nbytes = len(line.encode("utf-8"))
+                if out and used + nbytes > byte_budget:
+                    hit_budget = True
+                    break
+                out.append(line)
+                used += nbytes
+    except (PermissionError, OSError) as e:
+        return f"Error reading {label}: {e}"
+    if not out:
+        return f"{label} (offset {offset} is beyond the end of the file)"
+    last = offset + len(out) - 1
+    header = f"{label} (lines {offset}-{last}, first {used} bytes"
+    if len(out) >= limit or hit_budget:
+        header += f"; continue with offset={last + 1}"
+    header += "):\n"
+    return header + "".join(out)
+
+
 def _resolve_cache_path(filename):
     from src.elwand_paths import cache_dir
     base = str(cache_dir())
@@ -1218,9 +1274,9 @@ def _resolve_cache_path(filename):
     return resolved
 
 
-def _resolve_evidence_path(name, filename):
-    from src.elwand_paths import evidence_dir
-    root = os.path.normpath(str(evidence_dir()))
+def _resolve_navigation_path(name, filename):
+    from src.elwand_paths import navigations_dir
+    root = os.path.normpath(str(navigations_dir()))
     base = os.path.normpath(os.path.join(root, name))
     if not base.startswith(root + os.sep):
         return None
@@ -1658,7 +1714,7 @@ def _check_status(args, ctx=None):
         load_users, load_passwords, load_credentials, load_hashes)
     from src.shells import shell_db
     import os
-    from src.elwand_paths import evidence_dir, lst_dir, rules_dir, pocs_dir, reports_dir
+    from src.elwand_paths import navigations_dir, lst_dir, rules_dir, pocs_dir, reports_dir
 
     lines = ["Current Elwand state:"]
 
@@ -1718,12 +1774,12 @@ def _check_status(args, ctx=None):
     if sessions:
         lines.append(f"\nShell sessions: {len(sessions)} active")
 
-    ev_dir = str(evidence_dir())
-    if os.path.isdir(ev_dir):
-        evs = [e for e in os.listdir(ev_dir)
-               if os.path.isdir(os.path.join(ev_dir, e))]
-        if evs:
-            lines.append(f"Evidence sessions: {len(evs)}")
+    nav_dir = str(navigations_dir())
+    if os.path.isdir(nav_dir):
+        navs = [e for e in os.listdir(nav_dir)
+                if os.path.isdir(os.path.join(nav_dir, e))]
+        if navs:
+            lines.append(f"Navigations: {len(navs)}")
 
     from src.elwand_paths import list_lst, list_rules
     for label, merged in (("Dictionaries", list_lst()),
@@ -1811,28 +1867,28 @@ def _check_shells(args, ctx=None):
     return "\n".join(lines)
 
 
-@register("check_evidences")
-def _check_evidences(args, ctx=None):
+@register("check_navigations")
+def _check_navigations(args, ctx=None):
     import json
     import os
-    from src.elwand_paths import evidence_dir
+    from src.elwand_paths import navigations_dir
 
-    base = str(evidence_dir())
+    base = str(navigations_dir())
     if not os.path.isdir(base):
-        return "No evidence directory found."
+        return "No navigations directory found."
 
     names = sorted(
         n for n in os.listdir(base)
         if os.path.isdir(os.path.join(base, n))
     )
     if not names:
-        return "No evidence sessions found."
+        return "No navigation sessions found."
 
     name = args.get("name", "").strip()
     if name:
         if name not in names:
-            return f"Evidence session '{name}' not found."
-        return _describe_evidence_session(base, name, args)
+            return f"Navigation session '{name}' not found."
+        return _describe_navigation_session(base, name, args)
 
     offset = int(args.get("offset", 1))
     limit = int(args.get("limit", 20)) or 20
@@ -1842,7 +1898,7 @@ def _check_evidences(args, ctx=None):
     end = start + limit
     shown = names[start:end]
 
-    lines = [f"Evidence sessions ({len(names)} total):"]
+    lines = [f"Navigation sessions ({len(names)} total):"]
     for n in shown:
         session_dir = os.path.join(base, n)
         lines.append(f"\n  {n}/")
@@ -1851,6 +1907,10 @@ def _check_evidences(args, ctx=None):
             try:
                 with open(meta_path) as f:
                     meta = json.load(f)
+                if meta.get("type") in ("shell_recording", "shell_evidence"):
+                    lines.append("    type: shell recording")
+                    if meta.get("shell_ip"):
+                        lines.append(f"    ip: {meta['shell_ip']}")
                 if meta.get("target"):
                     lines.append(f"    target: {meta['target']}")
                 if meta.get("browser"):
@@ -1878,22 +1938,40 @@ def _check_evidences(args, ctx=None):
 
     if end < len(names):
         lines.append(f"\n  ... {len(names) - end} more sessions — use offset={end + 1}")
-    lines.append('\nUse check_evidences(name="<session>") to list its files and request dirs.')
+    lines.append('\nUse check_navigations(name="<session>") to list its files and request dirs.')
     return "\n".join(lines)
 
 
-def _describe_evidence_session(base, name, args):
+def _human_size(n):
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _describe_navigation_session(base, name, args):
     import json
     import os
 
     session_dir = os.path.join(base, name)
-    lines = [f"Evidence session: {name}/"]
+    lines = [f"Navigation session: {name}/"]
 
     meta_path = os.path.join(session_dir, "session.json")
     if os.path.isfile(meta_path):
         try:
             with open(meta_path) as f:
                 meta = json.load(f)
+            if meta.get("type") in ("shell_recording", "shell_evidence"):
+                lines.append("  type: shell recording")
+                if meta.get("shell_id"):
+                    lines.append(f"  shell: {meta['shell_id']}")
+                if meta.get("shell_ip"):
+                    lines.append(f"  ip: {meta['shell_ip']}")
             if meta.get("target"):
                 lines.append(f"  target: {meta['target']}")
             if meta.get("browser"):
@@ -1917,7 +1995,11 @@ def _describe_evidence_session(base, name, args):
     if files:
         lines.append(f"\nFiles ({len(files)}):")
         for f in files:
-            lines.append(f"  {f}")
+            try:
+                fsize = _human_size(os.path.getsize(os.path.join(session_dir, f)))
+            except OSError:
+                fsize = "?"
+            lines.append(f"  {f} ({fsize})")
 
     if dirs:
         offset = int(args.get("offset", 1))
@@ -3195,18 +3277,43 @@ def _read_cache(args, ctx=None):
     return _read_text_file(path, f"cache/{filename}", args)
 
 
-@register("read_evidence")
-def _read_evidence(args, ctx=None):
+@register("read_navigation")
+def _read_navigation(args, ctx=None):
     name = args.get("name", "").strip()
     filename = args.get("filename", "").strip()
     if not name or not filename:
         return "Missing name or filename."
-    path = _resolve_evidence_path(name, filename)
+    path = _resolve_navigation_path(name, filename)
     if not path:
         return f"Invalid filename: {filename}"
     if not os.path.isfile(path):
-        return f"File '{filename}' not found in evidence session '{name}'."
-    return _read_text_file(path, f"evidence/{name}/{filename}", args)
+        return f"File '{filename}' not found in navigation session '{name}'."
+    label = f"navigations/{name}/{filename}"
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        return f"Error reading {label}: {e}"
+    if size == 0:
+        return f"{label} (0 bytes — empty file)"
+    # Binary bodies (images, fonts, archives, wasm...) are not text: report
+    # them instead of spending context on mojibake.
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError as e:
+        return f"Error reading {label}: {e}"
+    if b"\x00" in head:
+        return (f"{label} is binary ({size} bytes) and cannot be read as text. "
+                "Its size, MIME type and file name are recorded in the sibling "
+                "request/response.json.")
+    if args.get("regex"):
+        if size > _NAV_MAX_REGEX_FILE:
+            return (f"{label} is {size / (1024 * 1024):.1f} MB — too large for a "
+                    "regex scan. Use offset/limit to page through it.")
+        return _read_text_file(path, label, args)
+    if size > _NAV_LARGE_FILE:
+        return _read_text_window(path, label, args)
+    return _read_text_file(path, label, args)
 
 
 @register("delete_file")
@@ -3246,24 +3353,24 @@ def _delete_file(args, ctx=None):
     return f"{ftype.capitalize()} '{fname}' deleted."
 
 
-@register("delete_evidence")
-def _delete_evidence(args, ctx=None):
+@register("delete_navigation")
+def _delete_navigation(args, ctx=None):
     import shutil
-    from src.elwand_paths import evidence_dir
+    from src.elwand_paths import navigations_dir
     name = args.get("name", "")
     if not name:
-        return "Missing evidence name."
-    base = str(evidence_dir())
+        return "Missing navigation name."
+    base = str(navigations_dir())
     if name == "all":
         if os.path.isdir(base):
             shutil.rmtree(base)
             os.makedirs(base, exist_ok=True)
-        return "All evidence deleted."
-    path = _resolve_evidence_path(name, "")
+        return "All navigations deleted."
+    path = _resolve_navigation_path(name, "")
     if not path or not os.path.isdir(path):
-        return f"Evidence session '{name}' not found."
+        return f"Navigation session '{name}' not found."
     shutil.rmtree(path)
-    return f"Evidence '{name}' deleted."
+    return f"Navigation '{name}' deleted."
 
 
 @register("delete_shell")

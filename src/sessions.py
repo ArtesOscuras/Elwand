@@ -1,7 +1,7 @@
 """Workspace sessions: one isolated data root per engagement.
 
 A session is a directory under ``<global home>/sessions/<id>/`` holding all the
-operational data (databases, credentials, evidence, handshakes, cache, POCs,
+operational data (databases, credentials, navigations, handshakes, cache, POCs,
 reports, logs and the LLM conversation). Global settings/assets (settings.json,
 llm.json, models catalog, bundled dictionaries/rules, browser profiles, the
 RT2800 driver) stay shared across sessions.
@@ -22,9 +22,12 @@ import src.elwand_paths as paths
 
 _LOCK = threading.Lock()
 
-_LEGACY_DIRS = ("databases", "credentials", "evidence", "handshakes",
+_LEGACY_DIRS = ("databases", "credentials", "handshakes",
                 "cache", "pocs", "reports", "logs")
-_SESSION_SUBDIRS = _LEGACY_DIRS + ("lst", "rules")
+# Old flat-layout names whose content was renamed: legacy -> session subdir.
+_LEGACY_RENAMED_DIRS = {"evidence": "navigations"}
+_SESSION_SUBDIRS = ("databases", "credentials", "navigations", "handshakes",
+                    "cache", "pocs", "reports", "logs", "lst", "rules")
 
 
 def _root():
@@ -130,6 +133,7 @@ def set_active(session_id):
     d = session_dir(session_id)
     if not d.is_dir():
         raise ValueError(f"Session not found: {session_id}")
+    _migrate_navigations_dir(d)
     paths.set_session_dir(d)
     _active_file().write_text(session_id)
     _touch(session_id)
@@ -194,10 +198,35 @@ def delete(session_id):
     shutil.rmtree(d)
 
 
+def _migrate_navigations_dir(d):
+    """Move a legacy ``evidence/`` store into ``navigations/`` in a session."""
+    old = d / "evidence"
+    if not old.is_dir():
+        return False
+    new = d / "navigations"
+    new.mkdir(parents=True, exist_ok=True)
+    moved = False
+    for item in list(old.iterdir()):
+        dst = new / item.name
+        if dst.exists():
+            continue
+        try:
+            shutil.move(str(item), str(dst))
+            moved = True
+        except (OSError, shutil.Error):
+            pass
+    try:
+        old.rmdir()
+    except OSError:
+        pass
+    return moved
+
+
 def _migrate_legacy():
     """Best-effort move of the old flat layout into a 'default' session."""
     home = paths.global_home()
     has_legacy = any((home / n).is_dir() for n in _LEGACY_DIRS) \
+        or any((home / n).is_dir() for n in _LEGACY_RENAMED_DIRS) \
         or (home / "session.json").is_file()
     if not has_legacy:
         return None
@@ -222,6 +251,18 @@ def _migrate_legacy():
         if not src.is_dir():
             continue
         dst = d / name
+        for item in list(src.iterdir()):
+            try:
+                shutil.move(str(item), str(dst / item.name))
+                moved = True
+            except (OSError, shutil.Error):
+                pass
+
+    for old_name, new_name in _LEGACY_RENAMED_DIRS.items():
+        src = home / old_name
+        if not src.is_dir():
+            continue
+        dst = d / new_name
         for item in list(src.iterdir()):
             try:
                 shutil.move(str(item), str(dst / item.name))
@@ -270,8 +311,25 @@ def _migrate_legacy():
     return sid
 
 
+def _migrate_all_navigations():
+    """Apply the ``evidence/`` → ``navigations/`` rename to every session."""
+    try:
+        entries = list(sessions_root().iterdir())
+    except OSError:
+        return
+    for d in entries:
+        if d.is_dir():
+            _migrate_navigations_dir(d)
+
+
 def bootstrap():
     """Ensure sessions exist, apply the active one, and return its id."""
+    sid = _bootstrap()
+    _migrate_all_navigations()
+    return sid
+
+
+def _bootstrap():
     existing = list_sessions()
     if not existing:
         migrated = _migrate_legacy()

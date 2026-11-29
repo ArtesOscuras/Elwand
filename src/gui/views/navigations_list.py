@@ -6,7 +6,7 @@ import tkinter.font as tkfont
 from src.gui import icons
 from .base import BaseView
 from .nav import build as build_nav
-from src.elwand_paths import evidence_dir as _evidence_dir
+from src.elwand_paths import navigations_dir as _navigations_dir
 
 MUTED = "#888888"
 BRIGHT = "#ffffff"
@@ -16,12 +16,12 @@ COL_GAP = "   "
 ICON_BASE = 50
 
 
-def _get_evidence_dir():
-    return str(_evidence_dir())
+def _get_navigations_dir():
+    return str(_navigations_dir())
 
 
-def _list_evidences():
-    base = _get_evidence_dir()
+def _list_navigations():
+    base = _get_navigations_dir()
     result = []
     if os.path.isdir(base):
         for entry in sorted(os.listdir(base)):
@@ -34,15 +34,18 @@ def _list_evidences():
                         with open(session_path) as f:
                             meta = json.load(f)
                         req_count = meta.get("request_count", 0)
+                        kind = meta.get("type", "")
                     except Exception:
-                        req_count = 0
-                    result.append({"name": entry, "requests": req_count})
+                        req_count, kind = 0, ""
+                    shell = kind in ("shell_recording", "shell_evidence")
+                    result.append({"name": entry, "requests": req_count,
+                                   "shell": shell})
     return result
 
 
-class EvidenceListView(BaseView):
-    name = "evidences"
-    description = "Recorded evidence sessions"
+class NavigationsListView(BaseView):
+    name = "navigations"
+    description = "Recorded browser navigations"
 
     MIN_NAME = 15
 
@@ -56,11 +59,11 @@ class EvidenceListView(BaseView):
         nav_frame = tk.Frame(header, bg="#000000")
         nav_frame.pack(pady=(0, 10))
 
-        build_nav(header, "evidences", self.master)
+        build_nav(header, "navigations", self.master)
 
         self._title_label = tk.Label(
             header,
-            text="Evidence",
+            text="Navigations",
             font=fonts.view_font_bold(22),
             fg=BRIGHT,
             bg="#000000",
@@ -130,14 +133,19 @@ class EvidenceListView(BaseView):
             self._poll_id = None
         self._items = []
 
+    @staticmethod
+    def _summary(item):
+        if item.get("shell"):
+            return "shell recording"
+        return f"{item['requests']} requests"
+
     def _insert_line(self, item, center_pad):
         name = item["name"]
-        reqs = item["requests"]
-        req_text = f"{reqs} requests"
+        req_text = self._summary(item)
 
         self.text.insert(tk.END, center_pad, "bright")
 
-        icon = icons.icon("evidence.png", size=icons.scaled(ICON_BASE))
+        icon = icons.icon("navigations.png", size=icons.scaled(ICON_BASE))
         if icon:
             self.text.image_create(tk.END, image=icon)
         else:
@@ -162,22 +170,22 @@ class EvidenceListView(BaseView):
             del_tag = f"del_{name}"
             self.text.tag_add(del_tag, "end-2c", "end-1c")
             self.text.tag_bind(del_tag, "<Button-1>", lambda e, n=name: (
-                self._delete_evidence(n), "break")[-1])
+                self._delete_navigation(n), "break")[-1])
 
         self.text.insert(tk.END, "\n", "muted")
 
     @staticmethod
-    def _delete_evidence(name):
-        base = _get_evidence_dir()
+    def _delete_navigation(name):
+        base = _get_navigations_dir()
         path = os.path.join(base, name)
         if os.path.isdir(path):
             shutil.rmtree(path)
 
     def _poll(self):
-        items = _list_evidences()
+        items = _list_navigations()
         self._items = items
 
-        current_hash = hash(tuple((i["name"], i["requests"]) for i in items))
+        current_hash = hash(tuple((i["name"], self._summary(i)) for i in items))
 
         if current_hash == self._last_hash:
             self._poll_id = self.after(2000, self._poll)
@@ -188,7 +196,7 @@ class EvidenceListView(BaseView):
         w_reqs = 10
         for item in items:
             w_name = max(w_name, len(item["name"]))
-            w_reqs = max(w_reqs, len(f"{item['requests']} requests"))
+            w_reqs = max(w_reqs, len(self._summary(item)))
 
         font = tkfont.Font(font=self.text.cget("font"))
         gap_px = font.measure(COL_GAP)
@@ -223,7 +231,7 @@ class EvidenceListView(BaseView):
         if not items:
             self.text.insert(tk.END, "\n", "bright")
             self.text.insert(tk.END, center_pad, "bright")
-            self.text.insert(tk.END, "No evidence sessions recorded yet.\n", "muted")
+            self.text.insert(tk.END, "No navigations recorded yet.\n", "muted")
         else:
             for item in items:
                 self._insert_line(item, center_pad)

@@ -3,7 +3,7 @@ import json
 import os
 import tkinter as tk
 from .base import BaseView
-from src.elwand_paths import evidence_dir as _evidence_dir
+from src.elwand_paths import navigations_dir as _navigations_dir
 
 MUTED = "#888888"
 BRIGHT = "#ffffff"
@@ -11,12 +11,12 @@ INFO = "#5ba3ec"
 SUCCESS = "#00cc66"
 
 
-def _get_evidence_dir():
-    return str(_evidence_dir())
+def _get_navigations_dir():
+    return str(_navigations_dir())
 
 
-def _load_evidence(name):
-    base = _get_evidence_dir()
+def _load_navigation(name):
+    base = _get_navigations_dir()
     session_path = os.path.join(base, name, "session.json")
     if not os.path.isfile(session_path):
         return None
@@ -25,7 +25,7 @@ def _load_evidence(name):
 
 
 def _list_requests(name):
-    base = _get_evidence_dir()
+    base = _get_navigations_dir()
     target_dir = os.path.join(base, name)
     results = []
     if os.path.isdir(target_dir):
@@ -46,12 +46,23 @@ def _list_requests(name):
                 else:
                     resp = {}
                 body = ""
-                if os.path.isfile(body_f):
-                    try:
-                        with open(body_f) as f:
-                            body = f.read()
-                    except Exception:
-                        pass
+                body_name = ""
+                if isinstance(resp, dict):
+                    body_name = (resp.get("body") or {}).get("file") or ""
+                if not body_name and os.path.isfile(body_f):
+                    body_name = "body.html"
+                if body_name:
+                    bpath = os.path.join(rpath, body_name)
+                    if os.path.isfile(bpath):
+                        try:
+                            with open(bpath, "rb") as f:
+                                raw = f.read()
+                            if b"\x00" in raw[:4096]:
+                                body = f"[binary body: {body_name}, {len(raw)} bytes]"
+                            else:
+                                body = raw.decode("utf-8", errors="replace")
+                        except OSError:
+                            body = ""
                 results.append((req, resp, body))
     return results
 
@@ -128,6 +139,11 @@ class _RequestDetailDialog(tk.Toplevel):
         self.text.insert(tk.END, "\u2500\u2500\u2500 Request \u2500\u2500\u2500\n", "section")
         self.text.insert(tk.END, f"Method:  {method}\n", "bright")
         self.text.insert(tk.END, f"URL:     {url}\n", "bright")
+        rtype = req.get("resourceType", "")
+        if rtype:
+            self.text.insert(tk.END, f"Type:    {rtype}\n", "bright")
+        if req.get("frameId"):
+            self.text.insert(tk.END, f"Frame:   {req['frameId']}\n", "muted")
 
         headers = req.get("headers", {})
         if headers:
@@ -162,11 +178,83 @@ class _RequestDetailDialog(tk.Toplevel):
             for k, v in resp_headers.items():
                 self.text.insert(tk.END, f"  {k}: {v}\n", "muted")
 
+        conn_rows = [
+            ("Protocol", resp.get("protocol", "")),
+            ("Remote IP", resp.get("remoteIPAddress", "")),
+            ("Remote port", resp.get("remotePort", "")),
+            ("Connection", resp.get("connectionId", "")),
+            ("From cache", "yes" if resp.get("fromDiskCache") else ""),
+            ("Service worker", "yes" if resp.get("fromServiceWorker") else ""),
+            ("Prefetch cache", "yes" if resp.get("fromPrefetchCache") else ""),
+            ("Encoded size", (f"{resp['encodedDataLength']} bytes"
+                              if resp.get("encodedDataLength") else "")),
+        ]
+        conn_rows = [(k, v) for k, v in conn_rows if v not in ("", None)]
+        if conn_rows:
+            self.text.insert(tk.END, "\nConnection:\n", "section")
+            for k, v in conn_rows:
+                self.text.insert(tk.END, f"  {k}: {v}\n", "muted")
+
+        timing = resp.get("timing") or {}
+        if timing:
+
+            def delta(a, b):
+                av, bv = timing.get(a), timing.get(b)
+                if av is None or bv is None or av < 0 or bv < 0:
+                    return None
+                return bv - av
+
+            trows = [
+                ("DNS", delta("dnsStart", "dnsEnd")),
+                ("Connect", delta("connectStart", "connectEnd")),
+                ("TLS", delta("sslStart", "sslEnd")),
+                ("Request sent", delta("sendStart", "sendEnd")),
+                ("Waiting (TTFB)", delta("sendEnd", "receiveHeadersEnd")),
+                ("Total", (timing.get("receiveHeadersEnd")
+                           if (timing.get("receiveHeadersEnd") or 0) >= 0 else None)),
+            ]
+            trows = [(k, v) for k, v in trows if v is not None]
+            if trows:
+                self.text.insert(tk.END, "\nTiming:\n", "section")
+                for k, v in trows:
+                    self.text.insert(tk.END, f"  {k}: {v:.1f} ms\n", "muted")
+
+        sec = resp.get("securityDetails") or {}
+        if sec:
+            self.text.insert(tk.END, "\nSecurity:\n", "section")
+            for label, key in (("Protocol", "protocol"),
+                               ("Cipher", "cipher"),
+                               ("Key exchange", "keyExchange"),
+                               ("Key group", "keyExchangeGroup"),
+                               ("Subject", "subjectName"),
+                               ("Issuer", "issuer"),
+                               ("Certificate ID", "certificateId")):
+                val = sec.get(key)
+                if val:
+                    self.text.insert(tk.END, f"  {label}: {val}\n", "muted")
+            san = sec.get("sanList") or []
+            if san:
+                self.text.insert(tk.END, f"  SAN: {', '.join(san)}\n", "muted")
+
         resp_cookies = resp.get("cookies", [])
         if resp_cookies:
             self.text.insert(tk.END, "\nResponse Cookies:\n", "section")
             for c in resp_cookies:
                 self.text.insert(tk.END, f"  {c.get('name', '')} = {c.get('value', '')}\n", "muted")
+
+        binfo = resp.get("body") or {}
+        if binfo:
+            desc = []
+            if binfo.get("file"):
+                desc.append(str(binfo["file"]))
+            if binfo.get("size") is not None:
+                desc.append(f"{binfo['size']} bytes")
+            if binfo.get("skipped"):
+                desc.append(f"skipped: {binfo['skipped']}")
+            if binfo.get("error"):
+                desc.append(f"error: {binfo['error']}")
+            if desc:
+                self.text.insert(tk.END, "\nBody: " + ", ".join(desc) + "\n", "muted")
 
         if body:
             self.text.insert(tk.END, "\n\u2500\u2500\u2500 Response Body \u2500\u2500\u2500\n", "section")
@@ -176,12 +264,12 @@ class _RequestDetailDialog(tk.Toplevel):
                 self.text.insert(tk.END, f"\n... truncated ({len(body)} total bytes)\n", "muted")
 
 
-class EvidenceDetailView(BaseView):
-    name = "evidence_detail"
-    description = "Evidence session detail"
+class NavigationDetailView(BaseView):
+    name = "navigation_detail"
+    description = "Navigation session detail"
 
-    def __init__(self, parent, ev_name, **kwargs):
-        self._ev_name = ev_name
+    def __init__(self, parent, navigation_name, **kwargs):
+        self._navigation_name = navigation_name
         super().__init__(parent, **kwargs)
 
     def _build_ui(self):
@@ -256,17 +344,59 @@ class EvidenceDetailView(BaseView):
         if self._on_back_click:
             self._on_back_click()
 
+    def _render_shell_recording(self, meta):
+        rows = [
+            ("Type", "Shell recording"),
+            ("Name", meta.get("name", "")),
+            ("Shell", str(meta.get("shell_id", ""))),
+            ("IP", meta.get("shell_ip", "")),
+            ("Started", (meta.get("started_at", "") or "")[:19].replace("T", " ")),
+            ("Ended", (meta.get("ended_at", "") or "")[:19].replace("T", " ")),
+            ("Lines", str(meta.get("output_lines", ""))),
+        ]
+        label_w = max(len(r[0]) for r in rows) + 2
+        for label, value in rows:
+            self.text.insert(tk.END, f"  {label + ':':<{label_w}} ", "muted")
+            self.text.insert(tk.END, f"{value or '-'}\n", "bright")
+
+        output = ""
+        path = os.path.join(_get_navigations_dir(), self._navigation_name,
+                            "shell_output.txt")
+        if os.path.isfile(path):
+            try:
+                with open(path, errors="replace") as f:
+                    output = f.read()
+            except OSError:
+                output = ""
+        if output:
+            self.text.insert(tk.END, "\nShell output:\n", "info")
+            truncated = output[:50000]
+            self.text.insert(tk.END, truncated, "bright")
+            if not truncated.endswith("\n"):
+                self.text.insert(tk.END, "\n")
+            if len(output) > 50000:
+                self.text.insert(
+                    tk.END,
+                    f"\n... truncated ({len(output)} total chars)\n", "muted")
+        else:
+            self.text.insert(tk.END, "\nNo shell output recorded.\n", "muted")
+
     def _refresh(self):
-        meta = _load_evidence(self._ev_name)
-        req_list = _list_requests(self._ev_name)
+        meta = _load_navigation(self._navigation_name)
+        req_list = _list_requests(self._navigation_name)
 
         self.text.configure(state=tk.NORMAL)
         self.text.delete("1.0", tk.END)
 
-        self._title_label.config(text=f"Evidence — {self._ev_name}")
+        self._title_label.config(text=f"Navigations — {self._navigation_name}")
 
         if not meta:
             self.text.insert(tk.END, "No session data found.\n", "muted")
+            self.text.configure(state=tk.DISABLED)
+            return
+
+        if meta.get("type") in ("shell_recording", "shell_evidence"):
+            self._render_shell_recording(meta)
             self.text.configure(state=tk.DISABLED)
             return
 

@@ -15,7 +15,9 @@ from src.machines import machine_db
 from src.machines import domain_db
 from .browsers import find_browsers, BrowserSelector
 from .cdp import CDPClient
-from .evidence import save_session_meta, update_session_count, save_request, target_dir
+from .navigations import (
+    EventLog, StreamLog, merge_session_meta, save_request, save_session_meta,
+    target_dir, update_session_count)
 
 from src.elwand_paths import chrome_profile_dir as _chrome_profile_dir
 from src import process_registry
@@ -25,12 +27,12 @@ USER_DATA_DIR = str(_chrome_profile_dir())
 
 
 class Recorder:
-    def __init__(self, target, browser_path, on_log=None, evidence_name=None, scope=None,
+    def __init__(self, target, browser_path, on_log=None, navigation_name=None, scope=None,
                  review_mode=False, on_review_request=None):
         self._target = target
         self._browser_path = browser_path
         self._on_log = on_log
-        self._evidence_name = evidence_name or target
+        self._navigation_name = navigation_name or target
         self._scope = scope
         self._review_mode = review_mode
         self._on_review_request = on_review_request
@@ -89,10 +91,14 @@ class Recorder:
 
     def _run(self):
         url = self._target if "://" in self._target else f"http://{self._target}"
-        tdir = target_dir(self._evidence_name)
-        _dbg(f"[webrecorder] target={self._target} evidence={self._evidence_name} browser={self._browser_path}")
+        tdir = target_dir(self._navigation_name)
+        _dbg(f"[webrecorder] target={self._target} navigation={self._navigation_name} browser={self._browser_path}")
 
         self._log(f"\nStarting webrecorder: {self._target}\n", "info")
+
+        event_log = None
+        websockets = {}
+        event_sources = {}
 
         try:
             import urllib.request
@@ -127,23 +133,26 @@ class Recorder:
 
             self._cdp = CDPClient(cdp_url)
 
-            meta = save_session_meta(tdir, self._evidence_name, os.path.basename(self._browser_path))
+            meta = save_session_meta(tdir, self._navigation_name, os.path.basename(self._browser_path))
             self._log(f"Recording to {tdir}\n")
             self._log(f"Browser active — navigate freely. Use 'webrecorder stop' when done.\n")
 
             requests = {}
-            extra_info = {}
             index = 0
             navigations = []
             certs = []
+            security_states = []
+            dialogs = []
+            event_log = EventLog(tdir)
 
             cdp_commands = [
-                ("Network.enable", {"maxTotalBufferSize": 100000000,
-                                     "maxResourceBufferSize": 50000000,
-                                     "maxPostDataSize": 65536}),
+                ("Network.enable", {"maxTotalBufferSize": 200000000,
+                                     "maxResourceBufferSize": 100000000,
+                                     "maxPostDataSize": 1048576}),
                 ("Network.setCacheDisabled", {"cacheDisabled": True}),
                 ("Page.enable", {}),
                 ("Security.enable", {}),
+                ("Network.setBypassServiceWorker", {"bypass": True}),
             ]
             for cmd, cmd_params in cdp_commands:
                 self._cdp.send(cmd, cmd_params)
@@ -171,198 +180,226 @@ class Recorder:
                 method = event.get("method")
                 params = event.get("params", {})
                 req_id = params.get("requestId", "")
+                event_log.write(method, params)
 
                 if method == "Network.requestWillBeSent":
                     redirect = params.get("redirectResponse")
-                    if redirect:
-                        redirect_url = redirect.get("url", "")
-                        redirect_status = redirect.get("status", 302)
-                        for rid, r in list(requests.items()):
-                            if r["url"] == redirect_url:
-                                r["status"] = redirect_status
-                                r["redirectStatus"] = redirect_status
-                                r["respHeaders"] = dict(redirect.get("headers", {}))
-                                r["mimeType"] = redirect.get("mimeType", "")
-                                set_cookie = r["respHeaders"].get("set-cookie") or r["respHeaders"].get("Set-Cookie") or ""
-                                r["respCookies"] = self._parse_cookies(set_cookie)
-
-                                index += 1
-                                save_request(tdir, index,
-                                             {"url": r["url"], "method": r["method"],
-                                              "headers": r["headers"], "postData": r.get("postData", ""),
-                                              "cookies": r.get("cookies", []),
-                                              "timing": r.get("timing", 0)},
-                                             {"status": r["status"],
-                                              "headers": r["respHeaders"],
-                                              "mimeType": r.get("mimeType", ""),
-                                              "cookies": r.get("respCookies", [])},
-                                             b"")
-                                self._log(f"  [{r['status']}] {r['method']} {self._short_url(r['url'])} (redirect)\n", "info")
-                                del requests[rid]
-                                update_session_count(tdir, index)
-                                self._save_url_to_inventory(r["url"])
-                                _dbg(f"[webrecorder] redirect saved [{r['method']}] {r['url'][:80]} status={r['status']} postData_len={len(r.get('postData',''))}")
-                                break
+                    if redirect and req_id in requests:
+                        r = requests[req_id]
+                        r["status"] = redirect.get("status", 302)
+                        r["statusText"] = redirect.get("statusText", "")
+                        r["redirectStatus"] = r["status"]
+                        r["respHeaders"] = dict(redirect.get("headers", {}))
+                        r["mimeType"] = redirect.get("mimeType", "")
+                        r["protocol"] = redirect.get("protocol", "")
+                        r["securityDetails"] = redirect.get("securityDetails", {})
+                        self._collect_response_cookies(r)
+                        self._remember_cert(certs, redirect.get("securityDetails"))
+                        chain = r.setdefault("redirectChain", [])
+                        chain.append({
+                            "url": r["url"],
+                            "status": r["status"],
+                            "location": (r["respHeaders"].get("location")
+                                         or r["respHeaders"].get("Location", "")),
+                        })
+                        index += 1
+                        save_request(tdir, index, self._req_payload(r),
+                                     self._resp_payload(r, {"skipped": "redirect"}),
+                                     None)
+                        self._log(f"  [{r['status']}] {r['method']} {self._short_url(r['url'])} (redirect)\n", "info")
+                        update_session_count(tdir, index)
+                        self._save_url_to_inventory(r["url"])
+                        _dbg(f"[webrecorder] redirect saved [{r['method']}] {r['url'][:80]} status={r['status']}")
+                        requests.pop(req_id, None)
 
                     req = params.get("request", {})
                     requests[req_id] = {
                         "url": req.get("url", ""),
                         "method": req.get("method", "GET"),
                         "headers": dict(req.get("headers", {})),
+                        "reqHeadersExtra": {},
+                        "associatedCookies": [],
                         "postData": req.get("postData", ""),
+                        "hasPostData": params.get("hasPostData", bool(req.get("postData"))),
                         "cookies": [],
-                        "timing": params.get("wallTime", 0),
+                        "resourceType": params.get("type", ""),
+                        "frameId": params.get("frameId", ""),
+                        "loaderId": params.get("loaderId", ""),
+                        "documentURL": params.get("documentURL", ""),
+                        "initiator": params.get("initiator", {}),
+                        "priority": params.get("priority", ""),
+                        "isSameSite": params.get("isSameSite"),
+                        "timestamp": params.get("timestamp"),
+                        "wallTime": params.get("wallTime"),
                         "respHeaders": {},
                         "respCookies": [],
                         "status": 0,
+                        "statusText": "",
                         "mimeType": "",
+                        "charset": "",
+                        "protocol": "",
+                        "remoteIPAddress": "",
+                        "remotePort": None,
+                        "connectionId": None,
+                        "fromDiskCache": False,
+                        "fromServiceWorker": False,
+                        "fromPrefetchCache": False,
+                        "encodedDataLength": 0,
+                        "timing": {},
+                        "securityDetails": {},
+                        "blockedReason": "",
+                        "corsErrorStatus": {},
                         "redirectStatus": 0,
+                        "redirectChain": [],
+                        "error": "",
                     }
                     self._save_url_to_inventory(requests[req_id]["url"])
 
                 elif method == "Network.requestWillBeSentExtraInfo":
                     if req_id in requests:
+                        r = requests[req_id]
                         headers = dict(params.get("headers", {}))
+                        r["reqHeadersExtra"] = headers
+                        r["associatedCookies"] = params.get("associatedCookies", [])
                         cookie_header = headers.get("Cookie") or headers.get("cookie") or ""
-                        requests[req_id]["cookies"] = self._parse_cookies(cookie_header)
-                    extra_info.setdefault(req_id, {})
-                    extra_info[req_id]["reqHeaders"] = dict(params.get("headers", {}))
+                        if cookie_header:
+                            r["cookies"] = self._parse_cookies(cookie_header)
 
                 elif method == "Network.responseReceived":
-                    resp = params.get("response", {})
                     if req_id in requests:
                         r = requests[req_id]
+                        resp = params.get("response", {})
                         r["status"] = resp.get("status", 0)
+                        r["statusText"] = resp.get("statusText", "")
                         r["respHeaders"] = dict(resp.get("headers", {}))
                         r["mimeType"] = resp.get("mimeType", "")
-                        sec = resp.get("securityDetails")
+                        r["charset"] = resp.get("charset", "")
+                        r["protocol"] = resp.get("protocol", "")
+                        r["remoteIPAddress"] = resp.get("remoteIPAddress", "")
+                        r["remotePort"] = resp.get("remotePort")
+                        r["connectionId"] = resp.get("connectionId")
+                        r["fromDiskCache"] = resp.get("fromDiskCache", False)
+                        r["fromServiceWorker"] = resp.get("fromServiceWorker", False)
+                        r["fromPrefetchCache"] = resp.get("fromPrefetchCache", False)
+                        r["timing"] = resp.get("timing") or {}
+                        sec = resp.get("securityDetails") or {}
+                        r["securityDetails"] = sec
                         if sec:
-                            _dbg(f"[webrecorder] securityDetails for {r['url']}: {json.dumps(sec, default=str)[:500]}")
-                            if sec.get("subjectName"):
-                                self._save_cert(tdir, certs, {
-                                "subject": sec.get("subjectName", ""),
-                                "issuer": sec.get("issuer", ""),
-                                "validFrom": sec.get("validFrom", 0),
-                                "validTo": sec.get("validTo", 0),
-                                "protocol": sec.get("protocol", ""),
-                                "sanList": sec.get("sanList", []),
-                            })
+                            _dbg(f"[webrecorder] securityDetails for {r['url']}: "
+                                 f"{json.dumps(sec, default=str)[:500]}")
+                            self._remember_cert(certs, sec)
 
                 elif method == "Network.responseReceivedExtraInfo":
                     if req_id in requests:
+                        r = requests[req_id]
                         headers = dict(params.get("headers", {}))
-                        set_cookie = headers.get("set-cookie") or headers.get("Set-Cookie") or ""
-                        requests[req_id]["respHeaders"].update(headers)
-                        if set_cookie:
-                            requests[req_id]["respCookies"] = self._parse_cookies(set_cookie)
+                        code = params.get("statusCode")
+                        if code:
+                            r["status"] = code
+                        r["respHeaders"].update(headers)
+                        self._collect_response_cookies(r)
 
                 elif method == "Network.loadingFinished":
                     if req_id in requests:
                         r = requests[req_id]
+                        r["encodedDataLength"] = params.get("encodedDataLength", 0)
                         redirect_status = r.get("redirectStatus", 0)
-                        body = b""
-                        if redirect_status not in (301, 302, 303, 307, 308):
+                        body = None
+                        body_meta = {"mimeType": r.get("mimeType", "")}
+                        if redirect_status in (301, 302, 303, 307, 308):
+                            body_meta["skipped"] = "redirect"
+                        elif r.get("method", "").upper() == "HEAD":
+                            body_meta["skipped"] = "HEAD request"
+                        else:
                             try:
                                 result = self._cdp.call("Network.getResponseBody",
                                                         {"requestId": req_id})
-                                if result:
+                                if result is not None:
                                     body_raw = result.get("body", "")
                                     if result.get("base64Encoded"):
                                         body = base64.b64decode(body_raw)
+                                        body_meta["base64"] = True
+                                        body_meta["encoding"] = "base64"
                                     else:
                                         body = body_raw.encode(errors="replace")
-                            except Exception:
-                                pass
+                                        body_meta["encoding"] = "utf-8"
+                                    body_meta["fetched"] = True
+                                else:
+                                    body_meta["fetched"] = False
+                                    body_meta["error"] = "empty getResponseBody result"
+                            except Exception as e:
+                                body_meta["fetched"] = False
+                                body_meta["error"] = str(e)[:300]
 
-                        if self._should_fetch_body(r["method"]) and not r["postData"]:
+                        if self._should_fetch_body(r["method"]) and not r.get("postData"):
                             self._try_fetch_post_data(r, req_id, "loadingFinished")
 
                         index += 1
-                        save_request(tdir, index,
-                                     {"url": r["url"], "method": r["method"],
-                                      "headers": r["headers"], "postData": r.get("postData", ""),
-                                      "cookies": r.get("cookies", []),
-                                      "timing": r.get("timing", 0)},
-                                     {"status": r.get("status", 0),
-                                      "headers": r.get("respHeaders", {}),
-                                      "mimeType": r.get("mimeType", ""),
-                                      "cookies": r.get("respCookies", [])},
-                                     body)
+                        save_request(tdir, index, self._req_payload(r),
+                                     self._resp_payload(r, body_meta), body)
 
                         self._log(f"  [{r.get('status', '?')}] {r['method']} {self._short_url(r['url'])}\n", "success")
-                        del requests[req_id]
                         update_session_count(tdir, index)
                         self._save_url_to_inventory(r["url"])
+                        requests.pop(req_id, None)
 
                 elif method == "Network.loadingFailed":
                     if req_id in requests:
                         r = requests[req_id]
                         r["status"] = 0
                         r["error"] = params.get("errorText", "unknown")
-
+                        r["blockedReason"] = params.get("blockedReason", "")
+                        r["corsErrorStatus"] = params.get("corsErrorStatus", {})
                         index += 1
-                        save_request(tdir, index,
-                                     {"url": r["url"], "method": r["method"],
-                                      "headers": r["headers"], "postData": r.get("postData", ""),
-                                      "cookies": r.get("cookies", []),
-                                      "error": r["error"]},
-                                     {"status": 0,
-                                      "headers": {},
-                                      "mimeType": "",
-                                      "cookies": [],
-                                      "error": r["error"]},
-                                     b"")
-
+                        save_request(tdir, index, self._req_payload(r),
+                                     self._resp_payload(r, {"skipped": "request failed"}),
+                                     None)
                         self._log(f"  [FAIL] {r['method']} {self._short_url(r['url'])} — {r['error']}\n", "error")
-                        del requests[req_id]
                         update_session_count(tdir, index)
                         self._save_url_to_inventory(r["url"])
+                        requests.pop(req_id, None)
 
                 elif method == "Network.requestServedFromCache":
-                    req = params.get("request", {})
-                    cached_id = req_id
-                    if cached_id not in requests:
-                        requests[cached_id] = {
-                            "url": req.get("url", ""),
-                            "method": req.get("method", "GET"),
-                            "headers": dict(req.get("headers", {})),
-                            "postData": "",
-                            "cookies": [],
-                            "timing": params.get("wallTime", 0),
-                            "respHeaders": {},
-                            "respCookies": [],
-                            "status": 200,
-                            "mimeType": "",
-                        }
-                    r = requests[cached_id]
-                    r["status"] = 200
-                    r["respHeaders"] = {"x-served-from": "cache"}
-                    index += 1
-                    save_request(tdir, index,
-                                 {"url": r["url"], "method": r["method"],
-                                  "headers": r["headers"], "postData": r.get("postData", ""),
-                                  "cookies": r.get("cookies", []),
-                                  "timing": r.get("timing", 0)},
-                                 {"status": 200,
-                                  "headers": {"x-served-from": "cache"},
-                                  "mimeType": r.get("mimeType", ""),
-                                  "cookies": []},
-                                 b"")
-                    self._log(f"  [200] {r['method']} {self._short_url(r['url'])} (cached)\n", "info")
-                    del requests[cached_id]
-                    update_session_count(tdir, index)
-                    self._save_url_to_inventory(r["url"])
+                    # loadingFinished still arrives for cached resources and
+                    # saves the record; just flag where it came from.
+                    if req_id in requests:
+                        requests[req_id]["fromDiskCache"] = True
 
                 elif method == "Page.frameNavigated":
                     frame = params.get("frame", {})
                     nav_url = frame.get("url", "")
                     if nav_url and nav_url != "about:blank":
-                        navigations.append({"url": nav_url, "time": time.time()})
-                        with open(os.path.join(tdir, "session.json")) as f:
-                            meta = json.load(f)
-                        meta["navigations"] = navigations
-                        with open(os.path.join(tdir, "session.json"), "w") as f:
-                            json.dump(meta, f, indent=2)
+                        navigations.append({
+                            "url": nav_url,
+                            "time": time.time(),
+                            "frameId": frame.get("id", ""),
+                            "parentId": frame.get("parentId", ""),
+                            "loaderId": frame.get("loaderId", ""),
+                            "type": frame.get("type", ""),
+                            "name": frame.get("name", ""),
+                            "securityOrigin": frame.get("securityOrigin", ""),
+                            "mimeType": frame.get("mimeType", ""),
+                        })
+                        merge_session_meta(tdir, navigations=navigations)
+
+                elif method == "Page.javascriptDialogOpening":
+                    dialogs.append({
+                        "type": params.get("type", ""),
+                        "message": params.get("message", ""),
+                        "defaultPrompt": params.get("defaultPrompt", ""),
+                        "url": params.get("url", ""),
+                        "time": time.time(),
+                    })
+                    merge_session_meta(tdir, dialogs=dialogs)
+
+                elif method == "Security.securityStateChanged":
+                    security_states.append({
+                        "securityState": params.get("securityState", ""),
+                        "scheme": params.get("scheme", ""),
+                        "explanations": params.get("explanations", []),
+                        "summary": params.get("summary", ""),
+                    })
+                    merge_session_meta(tdir, security_states=security_states)
 
                 elif method == "Security.certificateError":
                     cert_info = {
@@ -371,6 +408,75 @@ class Recorder:
                         "requestURL": params.get("requestURL", ""),
                     }
                     certs.append(cert_info)
+
+                elif method == "Network.webSocketCreated":
+                    log = StreamLog(tdir, "websockets", req_id)
+                    log.write(event="created", url=params.get("url", ""),
+                              initiator=params.get("initiator", {}))
+                    websockets[req_id] = {
+                        "id": req_id,
+                        "url": params.get("url", ""),
+                        "file": "websockets/" + log.name + ".jsonl",
+                        "frames": 0,
+                        "log": log,
+                    }
+
+                elif method == "Network.webSocketWillSendHandshakeRequest":
+                    rec = websockets.get(req_id)
+                    if rec:
+                        rec["log"].write(
+                            event="handshake_request",
+                            headers=params.get("request", {}).get("headers", {}))
+
+                elif method == "Network.webSocketHandshakeResponseReceived":
+                    rec = websockets.get(req_id)
+                    if rec:
+                        resp = params.get("response", {})
+                        rec["status"] = resp.get("status")
+                        rec["log"].write(event="handshake_response",
+                                         status=resp.get("status"),
+                                         statusText=resp.get("statusText", ""),
+                                         headers=resp.get("headers", {}))
+
+                elif method in ("Network.webSocketFrameSent",
+                                "Network.webSocketFrameReceived"):
+                    rec = websockets.get(req_id)
+                    if rec:
+                        fr = params.get("response", {})
+                        rec["frames"] += 1
+                        rec["log"].write(
+                            event="frame",
+                            direction=("sent" if method.endswith("Sent")
+                                       else "received"),
+                            opcode=fr.get("opcode"),
+                            mask=fr.get("mask", False),
+                            payload=fr.get("payloadData", ""))
+
+                elif method == "Network.webSocketFrameError":
+                    rec = websockets.get(req_id)
+                    if rec:
+                        rec["log"].write(event="error",
+                                         error=params.get("errorMessage", ""))
+
+                elif method == "Network.webSocketClosed":
+                    rec = websockets.get(req_id)
+                    if rec:
+                        rec["log"].write(event="closed")
+
+                elif method == "Network.eventSourceMessageReceived":
+                    rec = event_sources.get(req_id)
+                    if rec is None:
+                        log = StreamLog(tdir, "eventsource", req_id)
+                        rec = {"id": req_id,
+                               "file": "eventsource/" + log.name + ".jsonl",
+                               "messages": 0,
+                               "log": log}
+                        event_sources[req_id] = rec
+                    rec["messages"] += 1
+                    rec["log"].write(event="message",
+                                     eventName=params.get("eventName", ""),
+                                     eventId=params.get("eventId", ""),
+                                     data=params.get("data", ""))
 
                 elif method == "Fetch.requestPaused":
                     _dbg(f"[review] requestPaused: url={params.get('request',{}).get('url','')[:60]} stage={'Response' if 'responseStatusCode' in params else 'Request'} resourceType={params.get('resourceType','')}")
@@ -480,8 +586,37 @@ class Recorder:
                         send_it.wait()
                         _dbg(f"[review] send_it done")
 
-            self._save_certs_list(tdir, certs)
+            # Anything still in flight when the recording stops: persist it
+            # (without a body) so the navigation is not silently lost.
+            for _rid, r in list(requests.items()):
+                index += 1
+                save_request(tdir, index, self._req_payload(r),
+                             self._resp_payload(
+                                 r, {"skipped": "incomplete (no loadingFinished)"}),
+                             None)
+                update_session_count(tdir, index)
+            requests.clear()
+
+            if event_log is not None:
+                event_log.close()
+                event_log = None
+            for rec in list(websockets.values()):
+                rec["log"].close()
+            for rec in list(event_sources.values()):
+                rec["log"].close()
             update_session_count(tdir, index)
+            merge_session_meta(
+                tdir,
+                navigations=navigations,
+                certificates=certs,
+                security_states=security_states,
+                dialogs=dialogs,
+                websockets=[{k: v for k, v in rec.items() if k != "log"}
+                            for rec in websockets.values()],
+                eventsource=[{k: v for k, v in rec.items() if k != "log"}
+                             for rec in event_sources.values()],
+                request_count=index,
+            )
             if not self._stop_flag.is_set():
                 self._log(f"\nBrowser closed — recording stopped. {index} requests saved to {tdir}\n", "warning")
             else:
@@ -491,6 +626,18 @@ class Recorder:
             _dbg(f"[webrecorder] error: {e}")
             self._log(f"Recorder error: {e}\n", "error")
         finally:
+            if event_log is not None:
+                event_log.close()
+            for rec in list(websockets.values()):
+                try:
+                    rec["log"].close()
+                except Exception:
+                    pass
+            for rec in list(event_sources.values()):
+                try:
+                    rec["log"].close()
+                except Exception:
+                    pass
             if self._cdp:
                 try:
                     self._cdp.close()
@@ -563,27 +710,127 @@ class Recorder:
         return result
 
     @staticmethod
-    def _save_cert(tdir, certs, cert_info):
-        key = cert_info.get("subject", "")
-        for c in certs:
-            if c.get("subject") == key:
-                return
-        if key:
-            certs.append(cert_info)
+    def _parse_set_cookie(values):
+        """Parse Set-Cookie header value(s), keeping cookie attributes."""
+        if not values:
+            return []
+        if isinstance(values, str):
+            values = values.splitlines() or [values]
+        result = []
+        for raw in values:
+            parts = [p.strip() for p in str(raw).split(";") if p.strip()]
+            if not parts or "=" not in parts[0]:
+                continue
+            name, value = parts[0].split("=", 1)
+            cookie = {"name": name.strip(), "value": value.strip()}
+            for attr in parts[1:]:
+                if "=" in attr:
+                    k, v = attr.split("=", 1)
+                    cookie[k.strip().lower()] = v.strip()
+                else:
+                    cookie[attr.strip().lower()] = True
+            result.append(cookie)
+        return result
 
     @staticmethod
-    def _save_certs_list(tdir, certs):
-        _dbg(f"[webrecorder] _save_certs_list called, certs={len(certs)}")
-        if not certs:
+    def _collect_response_cookies(r):
+        headers = r.get("respHeaders") or {}
+        values = []
+        for k, v in headers.items():
+            if str(k).lower() == "set-cookie":
+                if isinstance(v, (list, tuple)):
+                    values.extend(v)
+                else:
+                    values.append(v)
+        if values:
+            parsed = Recorder._parse_set_cookie(values)
+            if parsed:
+                r["respCookies"] = parsed
+
+    @staticmethod
+    def _remember_cert(certs, sec):
+        """Store the full TLS securityDetails of a response, once per cert."""
+        if not sec:
             return
-        path = os.path.join(tdir, "session.json")
-        if os.path.isfile(path):
-            with open(path) as f:
-                meta = json.load(f)
-            meta["certificates"] = certs
-            with open(path, "w") as f:
-                json.dump(meta, f, indent=2)
-            _dbg(f"[webrecorder] certificates saved to session.json")
+        entry = {
+            "subject": sec.get("subjectName", ""),
+            "issuer": sec.get("issuer", ""),
+            "validFrom": sec.get("validFrom", 0),
+            "validTo": sec.get("validTo", 0),
+            "protocol": sec.get("protocol", ""),
+            "sanList": sec.get("sanList", []),
+            "certificateId": sec.get("certificateId", ""),
+            "cipher": sec.get("cipher", ""),
+            "keyExchange": sec.get("keyExchange", ""),
+            "keyExchangeGroup": sec.get("keyExchangeGroup", ""),
+            "serverSignatureAlgorithm": sec.get("serverSignatureAlgorithm"),
+            "certificateTransparencyCompliance": sec.get(
+                "certificateTransparencyCompliance", ""),
+            "signedCertificateTimestampList": sec.get(
+                "signedCertificateTimestampList", []),
+        }
+        if not (entry["certificateId"] or entry["subject"]):
+            return
+        for c in certs:
+            if entry["certificateId"] and \
+                    c.get("certificateId") == entry["certificateId"]:
+                return
+            if entry["subject"] and c.get("subject") == entry["subject"]:
+                return
+        certs.append(entry)
+
+    @staticmethod
+    def _req_payload(r):
+        """Full request record (everything CDP told us about the request)."""
+        return {
+            "url": r.get("url", ""),
+            "method": r.get("method", "GET"),
+            "resourceType": r.get("resourceType", ""),
+            "headers": r.get("headers", {}),
+            "headers_extra": r.get("reqHeadersExtra", {}),
+            "cookies": r.get("cookies", []),
+            "associated_cookies": r.get("associatedCookies", []),
+            "postData": r.get("postData", ""),
+            "hasPostData": r.get("hasPostData", bool(r.get("postData"))),
+            "frameId": r.get("frameId", ""),
+            "loaderId": r.get("loaderId", ""),
+            "documentURL": r.get("documentURL", ""),
+            "initiator": r.get("initiator", {}),
+            "priority": r.get("priority", ""),
+            "isSameSite": r.get("isSameSite"),
+            "timestamp": r.get("timestamp"),
+            "wallTime": r.get("wallTime"),
+            "redirectChain": r.get("redirectChain", []),
+            "error": r.get("error", ""),
+        }
+
+    @staticmethod
+    def _resp_payload(r, body_meta=None):
+        """Full response record (status, headers, connection, TLS, timing)."""
+        payload = {
+            "status": r.get("status", 0),
+            "statusText": r.get("statusText", ""),
+            "protocol": r.get("protocol", ""),
+            "mimeType": r.get("mimeType", ""),
+            "charset": r.get("charset", ""),
+            "headers": r.get("respHeaders", {}),
+            "cookies": r.get("respCookies", []),
+            "remoteIPAddress": r.get("remoteIPAddress", ""),
+            "remotePort": r.get("remotePort"),
+            "connectionId": r.get("connectionId"),
+            "fromDiskCache": r.get("fromDiskCache", False),
+            "fromServiceWorker": r.get("fromServiceWorker", False),
+            "fromPrefetchCache": r.get("fromPrefetchCache", False),
+            "encodedDataLength": r.get("encodedDataLength", 0),
+            "timing": r.get("timing", {}),
+            "securityDetails": r.get("securityDetails", {}),
+            "blockedReason": r.get("blockedReason", ""),
+            "corsErrorStatus": r.get("corsErrorStatus", {}),
+            "error": r.get("error", ""),
+        }
+        if body_meta is not None:
+            payload["body"] = body_meta
+        return payload
 
     def kill_browser(self):
         if self._browser_proc:

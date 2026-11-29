@@ -76,7 +76,7 @@ class ToolsView(BaseView):
         self._tools = [
             {"name": "Scanner", "action": "scanner", "desc": "Scan interface or ip."},
             {"name": "Fuzzer", "action": "fuzzer", "desc": "Fuzz directory or subdommains."},
-            {"name": "Webrecorder", "action": "webrecorder", "desc": "Record web evidences for analisis."},
+            {"name": "Webrecorder", "action": "webrecorder", "desc": "Record browser navigations for analysis."},
             {"name": "Bruteforce", "action": "bruteforce", "desc": "Brute force FTP, SSH, SMB credentials."},
             {"name": "Hashcat", "action": "hashcat", "desc": "Crack hashes with hashcat."},
             {"name": "Dicma", "action": "dicma", "desc": "Generate custom wordlists."},

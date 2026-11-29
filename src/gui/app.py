@@ -14,7 +14,7 @@ from . import windowing
 from . import theme
 from .console import Console
 from .visualizer import Visualizer
-from .views import SessionView, WifiView, NetworkView, DomainListView, EvidenceListView, CredentialListView, UsersView, PasswordsView, HashListView, ShellListView, ToolsView, InventoryView, PeopleView, ProcessView, ServicesView, DictionarysView, RulesView, PocsView, ReportsView, ReportView, HandshakesView
+from .views import SessionView, WifiView, NetworkView, DomainListView, NavigationsListView, CredentialListView, UsersView, PasswordsView, HashListView, ShellListView, ToolsView, InventoryView, PeopleView, ProcessView, ServicesView, DictionarysView, RulesView, PocsView, ReportsView, ReportView, HandshakesView
 from .dialogs import ScanDialog
 from src import settings as elwand_settings
 from src.machines import store, start_autosave as start_machines_autosave, stop_autosave as stop_machines_autosave
@@ -906,9 +906,9 @@ class App(tk.Tk):
         domain_view._on_domain_click = self._open_domain_view
         self.visualizer.register_view("domains", domain_view)
 
-        evidence_view = EvidenceListView(self.visualizer)
-        evidence_view._on_item_click = self._open_evidence_view
-        self.visualizer.register_view("evidences", evidence_view)
+        navigations_view = NavigationsListView(self.visualizer)
+        navigations_view._on_item_click = self._open_navigation_view
+        self.visualizer.register_view("navigations", navigations_view)
 
         cred_view = CredentialListView(self.visualizer)
         cred_view._on_cred_click = self._open_credential_view
@@ -974,7 +974,7 @@ class App(tk.Tk):
         self.console.set_escape_stop_callback(self._escape_stop_llm)
         self.console.set_clear_callback(self._save_session)
         self.console.register_command("view", self._cmd_view, "Switch or list views")
-        self.console.set_subcommands("view", ["list", "session", "wifi", "tools", "inventory", "machine", "domain", "shell", "credential", "hash", "user", "passwords", "people", "evidence", "process", "services", "dictionary", "rule", "poc", "report", "handshake"])
+        self.console.set_subcommands("view", ["list", "session", "wifi", "tools", "inventory", "machine", "domain", "shell", "credential", "hash", "user", "passwords", "people", "navigation", "process", "services", "dictionary", "rule", "poc", "report", "handshake"])
         self.console.register_command("use", self._cmd_use, "Use a tool")
         self.console.set_subcommands("use", ["scanner", "port-inspector", "fuzzer", "webrecorder", "nslookup", "ping", "tcpscan", "udpscan", "bannergrab", "whatweb", "bruteforce", "hashcat", "dicma", "wifioperator"])
         self.console.register_command("connect", self._cmd_connect, "Connect via FTP/SFTP/SSH/WinRM")
@@ -984,7 +984,7 @@ class App(tk.Tk):
         self.console.register_command("stop", self._cmd_stop, "Stop running tools/services")
         self.console.set_subcommands("stop", self._stop_targets)
         self.console.register_command("delete", self._cmd_delete, "Delete stored data")
-        self.console.set_subcommands("delete", ["all", "dbs", "credential", "evidence", "hash", "handshake", "machine", "domain", "session", "user", "password", "shell", "people", "dictionary", "rule", "poc", "report", "inventory", "cache", "wifi", "provider"])
+        self.console.set_subcommands("delete", ["all", "dbs", "credential", "navigation", "hash", "handshake", "machine", "domain", "session", "user", "password", "shell", "people", "dictionary", "rule", "poc", "report", "inventory", "cache", "wifi", "provider"])
         self.console.register_command("edit", self._cmd_edit, "Edit inventory items")
         self.console.set_subcommands("edit",
                                      ["hash", "poc", "report", "user", "credential", "people"])
@@ -1004,7 +1004,7 @@ class App(tk.Tk):
         self.console.set_system_stop_handler(self._stop_system)
 
         self.console.set_arg2_provider("delete", "credential", self._autocomplete_credential_user)
-        self.console.set_arg2_provider("delete", "evidence", self._autocomplete_evidence)
+        self.console.set_arg2_provider("delete", "navigation", self._autocomplete_navigation)
         self.console.set_arg2_provider("delete", "hash", self._autocomplete_hash)
         self.console.set_arg2_provider("delete", "handshake", self._autocomplete_handshakes)
         self.console.set_arg2_provider("delete", "machine", self._autocomplete_store_ip)
@@ -1024,7 +1024,7 @@ class App(tk.Tk):
         self.console.set_arg2_provider("view", "credential", self._autocomplete_credential_user_noall)
         self.console.set_arg2_provider("view", "user", self._autocomplete_user_noall)
         self.console.set_arg2_provider("view", "hash", self._autocomplete_hash_noall)
-        self.console.set_arg2_provider("view", "evidence", self._autocomplete_evidence_only)
+        self.console.set_arg2_provider("view", "navigation", self._autocomplete_navigation_only)
         self.console.set_arg2_provider("view", "wifi", self._autocomplete_wifi_networks)
         self.console.set_arg2_provider("view", "people", self._autocomplete_people_noall)
         self.console.set_arg2_provider("view", "dictionary", self._autocomplete_dictionary_noall)
@@ -1582,11 +1582,11 @@ class App(tk.Tk):
         return App._hash_choices()
 
     @staticmethod
-    def _autocomplete_evidence_only(prefix):
-        from src.elwand_paths import evidence_dir
+    def _autocomplete_navigation_only(prefix):
+        from src.elwand_paths import navigations_dir
         results = []
         try:
-            for name in sorted(os.listdir(str(evidence_dir()))):
+            for name in sorted(os.listdir(str(navigations_dir()))):
                 results.append(name)
         except OSError:
             pass
@@ -1689,11 +1689,11 @@ class App(tk.Tk):
         return results
 
     @staticmethod
-    def _autocomplete_evidence(prefix):
-        from src.elwand_paths import evidence_dir
+    def _autocomplete_navigation(prefix):
+        from src.elwand_paths import navigations_dir
         results = ["all"]
         try:
-            for name in sorted(os.listdir(str(evidence_dir()))):
+            for name in sorted(os.listdir(str(navigations_dir()))):
                 results.append(name)
         except OSError:
             pass
@@ -1787,11 +1787,11 @@ class App(tk.Tk):
                 self._cmd_view_user(rest)
             else:
                 self.visualizer.activate_view("users")
-        elif sub == "evidence":
+        elif sub == "navigation":
             if rest:
-                self._cmd_view_evidence_name(rest)
+                self._cmd_view_navigation_name(rest)
             else:
-                self.visualizer.activate_view("evidences")
+                self.visualizer.activate_view("navigations")
         elif sub == "wifi":
             if rest:
                 self._cmd_view_wifi(rest)
@@ -2134,7 +2134,7 @@ class App(tk.Tk):
             return
         browser_path = list(browsers.keys())[0]
 
-        evidence_name = self._next_project_name()
+        navigation_name = self._next_project_name()
 
         url = f"{scheme}://{target}"
         if port:
@@ -2151,16 +2151,17 @@ class App(tk.Tk):
             self.console.warning("A webrecorder is already running.")
             return
 
-        self._recorder = Recorder(url, browser_path, on_log=on_log, evidence_name=evidence_name)
+        self._recorder = Recorder(url, browser_path, on_log=on_log,
+                                  navigation_name=navigation_name)
         self._recorder.start()
-        self.console.info(f"Recorder started: {url}  (evidence: {evidence_name})")
+        self.console.info(f"Recorder started: {url}  (navigation: {navigation_name})")
 
     @staticmethod
     def _next_project_name():
-        from src.elwand_paths import evidence_dir
+        from src.elwand_paths import navigations_dir
         for i in range(1, 100):
             name = f"project_{i:02d}"
-            if not os.path.isdir(os.path.join(str(evidence_dir()), name)):
+            if not os.path.isdir(os.path.join(str(navigations_dir()), name)):
                 return name
         return "project_01"
 
@@ -3164,18 +3165,18 @@ class App(tk.Tk):
                 return
         self.console.warning(f"No person found for: {target}")
 
-    def _cmd_view_evidence_name(self, args):
+    def _cmd_view_navigation_name(self, args):
         if not args:
-            self.console.body("Usage: view evidence <name>")
+            self.console.body("Usage: view navigation <name>")
             return
-        self._open_evidence_view(args[0])
+        self._open_navigation_view(args[0])
 
-    def _open_evidence_view(self, name):
-        view_name = f"evidence_{name}"
+    def _open_navigation_view(self, name):
+        view_name = f"navigation_{name}"
         if view_name not in self.visualizer.get_view_names():
-            from .views import EvidenceDetailView
-            detail_view = EvidenceDetailView(self.visualizer, name)
-            detail_view._on_back_click = lambda: self.visualizer.activate_view("evidences")
+            from .views import NavigationDetailView
+            detail_view = NavigationDetailView(self.visualizer, name)
+            detail_view._on_back_click = lambda: self.visualizer.activate_view("navigations")
             self.visualizer.register_view(view_name, detail_view)
         self.visualizer.activate_view(view_name)
 
@@ -6348,7 +6349,7 @@ class App(tk.Tk):
             review_kw["review_mode"] = True
             review_kw["on_review_request"] = on_review_request
 
-        self._recorder = Recorder(target, browser_path, on_log=on_log, evidence_name=name,
+        self._recorder = Recorder(target, browser_path, on_log=on_log, navigation_name=name,
                                    scope=scope, **review_kw)
         self._recorder.start()
 
@@ -6359,7 +6360,6 @@ class App(tk.Tk):
 
     def _run_recorder(self, target):
         from src.tools.webrecorder import find_browsers, BrowserSelector, Recorder
-        from src.tools.webrecorder import evidence
 
         browsers = find_browsers()
         if not browsers:
@@ -6395,7 +6395,7 @@ class App(tk.Tk):
 
     def _cmd_delete(self, args):
         if not args:
-            self.console.body("Usage: delete <all|dbs|inventory|machine|domain|session|user|credential|password|hash|handshake|people|shell|evidence|poc|report|dictionary|rule|cache|wifi|provider>")
+            self.console.body("Usage: delete <all|dbs|inventory|machine|domain|session|user|credential|password|hash|handshake|people|shell|navigation|poc|report|dictionary|rule|cache|wifi|provider>")
             return
         sub = args[0].lower()
         if sub == "all":
@@ -6404,8 +6404,8 @@ class App(tk.Tk):
             self._cmd_delete_dbs(args[1:])
         elif sub == "credential":
             self._cmd_delete_credential(args[1:])
-        elif sub == "evidence":
-            self._cmd_delete_evidence_single(args[1:])
+        elif sub == "navigation":
+            self._cmd_delete_navigation_single(args[1:])
         elif sub == "hash":
             self._cmd_delete_hash(args[1:])
         elif sub == "handshake":
@@ -6500,26 +6500,26 @@ class App(tk.Tk):
                 return
         self.console.warning(f"No credential found for: {username}")
 
-    def _cmd_delete_evidence_single(self, args):
+    def _cmd_delete_navigation_single(self, args):
         import shutil
-        from src.elwand_paths import evidence_dir
+        from src.elwand_paths import navigations_dir
         if not args:
-            self.console.body("Usage: delete evidence <name|all>")
+            self.console.body("Usage: delete navigation <name|all>")
             return
         name = args[0]
-        base = str(evidence_dir())
+        base = str(navigations_dir())
         if name == "all":
             if os.path.isdir(base):
                 shutil.rmtree(base)
                 os.makedirs(base, exist_ok=True)
-            self.console.info("All evidence data cleared")
+            self.console.info("All navigation data cleared")
             return
         path = os.path.join(base, name)
         if not os.path.isdir(path):
-            self.console.warning(f"No evidence session found: {name}")
+            self.console.warning(f"No navigation session found: {name}")
             return
         shutil.rmtree(path)
-        self.console.success(f"Evidence '{name}' deleted")
+        self.console.success(f"Navigation '{name}' deleted")
 
     def _cmd_delete_hash(self, args):
         if not args:
@@ -6814,18 +6814,6 @@ class App(tk.Tk):
         delete_password(pwd)
         self.console.success("Password deleted")
 
-    def _cmd_delete_evidence(self, args):
-        import shutil
-        from src.tools.webrecorder.evidence import target_dir
-        evidence_dir = target_dir(".")
-        evidence_dir = os.path.dirname(evidence_dir)
-        if os.path.isdir(evidence_dir):
-            shutil.rmtree(evidence_dir)
-            os.makedirs(evidence_dir, exist_ok=True)
-            self.console.info("All evidence data cleared")
-        else:
-            self.console.info("Evidence directory not found")
-
     def _cmd_delete_inventory(self, args):
         from src.machines.credential_db import (
             load_users, delete_user, load_passwords, delete_password,
@@ -6899,7 +6887,7 @@ class App(tk.Tk):
 
     def _cmd_delete_all(self):
         import shutil
-        from src.elwand_paths import evidence_dir, pocs_dir, cache_dir
+        from src.elwand_paths import navigations_dir, pocs_dir, cache_dir
         from src.machines.people_db import delete_all as del_people
         from src.shells import shell_db
 
@@ -6918,7 +6906,7 @@ class App(tk.Tk):
         for s in list(shell_db.get_all()):
             shell_db.close_session(s["id"])
 
-        base = str(evidence_dir())
+        base = str(navigations_dir())
         if os.path.isdir(base):
             shutil.rmtree(base)
             os.makedirs(base, exist_ok=True)
@@ -6934,7 +6922,7 @@ class App(tk.Tk):
         from src.tools.scanner import wifi_monitor
         wifi_monitor.clear()
 
-        self.console.success("All data cleared (machines, domains, inventory, people, shells, evidence, POCs, cache, WiFi networks/probes). Dictionaries, rules and reports preserved.")
+        self.console.success("All data cleared (machines, domains, inventory, people, shells, navigations, POCs, cache, WiFi networks/probes). Dictionaries, rules and reports preserved.")
 
     # ─── Work sessions ─────────────────────────────────────────────
 

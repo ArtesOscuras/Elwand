@@ -6,7 +6,7 @@
 
 Elwand is a Python-based penetration testing platform that provides both a command-line interface and a graphical user interface within the same application.
 
-The application is intended to assist security professionals during assessments by combining interactive workflows, evidence collection, and structured data visualization.
+The application is intended to assist security professionals during assessments by combining interactive workflows, browser navigation recording, and structured data visualization.
 
 The project must remain maintainable, portable, and suitable for installation through `pipx`.
 
@@ -388,7 +388,7 @@ All filesystem paths are defined in a single module. Never use `os.path.dirname(
 
 * **Package data** (bundled with pipx): `fonts_dir()`, `icons_dir()`, `hashcat_db()`, `logs_dir()`, `stock_lst_dir()`, `stock_rules_dir()`.
 * **Global** (shared by every work session): `settings_file()`, `models_catalog_file()`, `chrome_profile_dir()`, `antibot_profile_dir()`, `rt2800_*`, `global_lst_dir()`/`global_rules_dir()` (downloaded/shared dictionaries), `global_home()`.
-* **Per-session** (inside the active session dir): `databases_dir()`, `credentials_dir()`, `evidence_dir()`, `handshakes_dir()`, `cache_dir()`, `pocs_dir()`, `reports_dir()`, `runtime_logs_dir()`, `session_file()`, and the writable `lst_dir()`/`rules_dir()`.
+* **Per-session** (inside the active session dir): `databases_dir()`, `credentials_dir()`, `navigations_dir()`, `handshakes_dir()`, `cache_dir()`, `pocs_dir()`, `reports_dir()`, `runtime_logs_dir()`, `session_file()`, and the writable `lst_dir()`/`rules_dir()`.
 * Dictionaries/rules resolve with `resolve_lst(name)` / `resolve_rules(name)` (session → shared → bundled stock), list with `list_lst()` / `list_rules()` (name → `"stock"`/`"session"`), and delete with `delete_lst()` / `delete_rule()` (session files only; bundled/stock files are never removed). `browse_lst_dir()`/`browse_rules_dir()` pick a sensible initial directory for file choosers.
 * Runtime directories are created lazily with `os.makedirs(exist_ok=True)`.
 * Override the runtime root via the `ELWAND_HOME` environment variable.
@@ -399,9 +399,9 @@ All filesystem paths are defined in a single module. Never use `os.path.dirname(
 
 ## Work Sessions (`src/sessions.py`)
 
-Elwand stores each engagement in an isolated **work session** directory. This keeps machines/domains/inventory/evidence/LLM conversation separate and makes save/restore/delete a directory operation.
+Elwand stores each engagement in an isolated **work session** directory. This keeps machines/domains/inventory/navigations/LLM conversation separate and makes save/restore/delete a directory operation.
 
-* Layout: `<global home>/sessions/<id>/` with `databases/`, `credentials/`, `evidence/`, `handshakes/`, `cache/`, `pocs/`, `reports/`, `logs/`, `lst/`, `rules/`, `session.json` (LLM) and `meta.json` (name/created/updated/target/notes).
+* Layout: `<global home>/sessions/<id>/` with `databases/`, `credentials/`, `navigations/`, `handshakes/`, `cache/`, `pocs/`, `reports/`, `logs/`, `lst/`, `rules/`, `session.json` (LLM) and `meta.json` (name/created/updated/target/notes).
 * `src/sessions.py` (stdlib only) provides `bootstrap()`, `create(name)`, `list_sessions()`, `read_meta()`, `rename()`, `delete()`, `set_active()`, `get_active_id()`, `session_dir()`. The active id is persisted in `<global home>/active_session`.
 * `bootstrap()` (called early in `App.__init__`, before `load_mdns_cache()`/`store.load()`) ensures a session exists, applies it via `elwand_paths.set_session_dir()`, and best-effort migrates the old flat layout into a `default` session (moving only user-created dictionaries/rules; seeded stock copies are left behind). Sessions created without a custom name are named `new1`, `new2`, … (`create(None)`); a fresh install starts as `new1`.
 * Console (normalized with the other commands): `view session` opens the session list; `view session <id|name>` opens that session's detail view; `set session <id|name>` switches to that session (arg-2 autocomplete by custom name, names with spaces accepted); `add session [name]` creates a session (auto `new1`, `new2`, … when no name) and switches to it; `delete session <id|name> [force]` deletes (a **non-active** one directly, the **active** one only with `force` — creates a fresh session, switches to it and then deletes the old one; same busy guard, a failed/rejected switch removes the freshly created session). Only creating a session prints in green; everything else is grey. `view session`/`delete session` autocomplete inserts the session's **custom name** when unique (names with spaces are accepted; the args are joined).
@@ -825,28 +825,88 @@ The **Process** view (`ProcessView`, nav name `process`) lists the tools Elwand 
 * Keep names/details short; `detail` is a single column.
 * Do not add listeners/WiFi monitor here — they belong to Services.
 
-## Evidence Collection
+## Navigations (browser recordings)
 
-Elwand includes mechanisms for recording and preserving evidence generated during assessments.
+Elwand records browser navigations through the **Webrecorder** (CDP on port 9222) and keeps
+them for later analysis. They used to be called "evidence"; the store, the view, the console
+commands and the agent tools are now all named **navigation(s)**.
 
-Evidence is stored under:
+Navigations are stored under:
 
 ```
-~/.local/share/elwand/evidence/
+~/.local/share/elwand/sessions/<id>/navigations/
 ```
+
+Layout of each recorded session (`"format": 2` in `session.json`):
+
+```
+<name>/session.json        target, browser, started_at, ended_at, request_count,
+                           navigations[] (url, frameId, loaderId, type, ...),
+                           certificates[] (subject, issuer, cipher, keyExchange,
+                           certificateId, SAN, SCT/CT), security_states[],
+                           dialogs[], websockets[] and eventsource[] summaries
+<name>/events.jsonl        raw CDP event log (dataReceived and ws/SSE frames
+                           excluded; those live in their own logs)
+<name>/websockets/<id>.jsonl   created/handshake_request/handshake_response/
+                               frame(sent|received)/error/closed
+<name>/eventsource/<id>.jsonl  server-sent events (eventName/id/data)
+<name>/NNNN_<METHOD>_<path>/request.json    url, method, resourceType, headers,
+                                            headers_extra, cookies,
+                                            associated_cookies, postData,
+                                            frameId, loaderId, documentURL,
+                                            initiator, priority, isSameSite,
+                                            timestamp, wallTime, redirectChain
+<name>/NNNN_<METHOD>_<path>/response.json   status, statusText, protocol,
+                                            mimeType, charset, headers, cookies
+                                            (with attributes), remoteIPAddress,
+                                            remotePort, connectionId,
+                                            fromDiskCache/ServiceWorker/
+                                            PrefetchCache, encodedDataLength,
+                                            timing (full CDP breakdown),
+                                            securityDetails (cipher, keyExchange,
+                                            certificateId, SCT/CT),
+                                            blockedReason, corsErrorStatus,
+                                            error, body {file,size,encoding,
+                                            fetched,skipped,error}
+<name>/NNNN_<METHOD>_<path>/body.<ext>      response body with its real
+                                            extension (body.html/json/js/png/
+                                            bin/...), written even when empty
+```
+
+Capture notes: `Network.getResponseBody` failures are recorded (`body.error`),
+redirects/HEAD/failed/cached entries are stored with `body.skipped` or no body,
+requests still in flight when the recording stops are flushed without a body,
+and bodies are never written as text when they are binary.
+
+Reading (agent): `read_navigation` rejects binary files (reports name/size
+instead), streams a bounded window for files >4 MB, and refuses regex scans
+above 32 MB. `check_navigations` lists files with their sizes.
+
+Shell recordings from the terminal ("Record shell") are stored in the same directory as
+`<name>/session.json` (`type: "shell_recording"`, shell id/IP) + `shell_output.txt`; the
+detail view renders them with their own layout.
 
 Purpose:
 
-* Preserve artifacts generated during operations.
+* Preserve recorded traffic and shell output generated during operations.
 * Support later analysis by Large Language Models (LLMs).
 * Maintain a reproducible assessment trail.
 
 Guidelines:
 
-* Store evidence in a structured and consistent manner.
+* Store navigations in a structured and consistent manner.
 * Prefer machine-readable formats when practical.
-* Avoid modifying existing evidence unless explicitly required.
+* Avoid modifying existing recordings unless explicitly required.
 * Preserve timestamps and contextual metadata whenever possible.
+* The store was renamed from `evidence/` to `navigations/`; `src/sessions.py`
+  (`_migrate_navigations_dir`) moves legacy `evidence/` directories on bootstrap and on
+  session switch, and `_LEGACY_RENAMED_DIRS` maps the old flat-layout name.
+* The agent learns what a navigation is from the tool descriptions and from the
+  `Navigations:` block of the `system` prompt. `src/llm/config.py` patches prompts
+  saved by older versions: it replaces `check_evidences`/`read_evidence`/
+  `delete_evidence` with the new tool names and appends the block when missing
+  (same approach as the decorative `bash`/`read` note). When renaming a tool,
+  add it to `_RENAMED_TOOLS`.
 
 ---
 
@@ -966,14 +1026,14 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 
 | Tool | Description |
 |---|---|
-| `check_status` | Get current Elwand state summary: all machine IPs with hostname, domain, device type, and port counts; all domain names; plus counts of users, credentials, passwords, hashes, evidence sessions, shell sessions |
+| `check_status` | Get current Elwand state summary: all machine IPs with hostname, domain, device type, and port counts; all domain names; plus counts of users, credentials, passwords, hashes, navigations, shell sessions |
 | `check_machine` | Get all known info about a machine (IP, hostname, IPv6, MAC, model, device type, OS, domain, timestamps, ports, banners, web services, users) |
 | `check_domain` | Get all known info about a domain (subdomains, directories, web services, machines) |
 | `check_inventory` | Get full inventory: users, credentials, passwords, hashes, people, tickets, dictionaries, rules |
 | `check_hash` | List all hashes (truncated). With `hash_id`: return full hash value and details |
 | `check_shells` | List all shell sessions with ID, type, status, active flag, IP, ports, OS, timestamps |
-| `check_evidences` | List evidence sessions with metadata (no file contents). Without `name`: sessions list, paginated via offset/limit (default 20). With `name`: that session's files + request dirs, paginated via offset/limit (default 60). |
-| `read_evidence` | Read a specific file from an evidence session (`session.json`, `request.json`, `response.json`, `body.html`) with offset/limit pagination or regex search (`context_before`/`context_after`). Path-traversal protected via `_resolve_evidence_path`. Bounded like `read_cache`. |
+| `check_navigations` | List recorded navigation sessions with metadata (no file contents; files are listed with their sizes). Without `name`: sessions list, paginated via offset/limit (default 20). With `name`: that session's files + request dirs, paginated via offset/limit (default 60). |
+| `read_navigation` | Read one file from a recorded navigation session (`session.json`, `events.jsonl`, `NNNN_METHOD_<path>/request.json`, `.../response.json`, the response body `body.<ext>`, `shell_output.txt`, `websockets/*.jsonl`, `eventsource/*.jsonl`) with offset/limit pagination or regex search (`context_before`/`context_after`). Binary bodies are reported (name/size), files >4 MB are streamed window by window and regex is refused above 32 MB. Path-traversal protected via `_resolve_navigation_path`. |
 | `check_fuzz_results` | Retrieve fuzz results for a machine: saved directories and subdomains discovered via fuzzing. Uses offset/limit pagination (default: 60 entries per section). |
 
 **Mutation tools:**
@@ -1036,7 +1096,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `bruteforce_start` | Start a brute force attack (`protocol`, `target`, optional `port`) |
 | `fuzz_start` | Start directory/vhost/DNS fuzzing (`method`, `target`, `wordlist`, optional `port`, `scheme`, `skip_codes`, `hide_size`, `workers`). Performs wildcard detection before scanning — aborts if catch-all found. Runs asynchronously — directory hits are saved (with port/scheme) to the resolved machine **and**, for domain targets, also to the domain (registered if needed); vhost/DNS hits go to `subdomains`. Use `check_fuzz_results` to retrieve them. |
 
-**Infrastructure tools** (10) — manage services, files, evidence, and shell sessions:
+**Infrastructure tools** (10) — manage services, files, navigations, and shell sessions:
 
 | Tool | Description |
 |---|---|
@@ -1044,7 +1104,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `list_files` | List available files by type: dictionary, rule, poc, or cache |
 | `delete_file` | Delete a dictionary, rule, POC, or cache file (`file_type`, `filename`) |
 | `read_cache` | Read a cached tool output file from `cache/` with optional offset/limit pagination, or regex search with context lines (`regex`, `context_before`, `context_after`) |
-| `delete_evidence` | Delete an evidence session by name, or `"all"` |
+| `delete_navigation` | Delete a navigation session by name, or `"all"` |
 | `delete_shell` | Delete a shell session by ID, or `"all"` |
 | `shell_exec` | Send a command to a shell session and wait for output |
 | `shell_wait` | Wait for more output from a running shell command |
@@ -1098,7 +1158,7 @@ POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonst
 - `view poc` — shows the `PocsView` listing
 - `view poc <filename>` — opens the POC in `PocDialog`
 - `delete poc <filename|all>` — deletes POC files
-- `delete all` — wipes all operational data (machines, domains, users/credentials/passwords/hashes/tickets, people, shells, evidence, POCs, cache, mDNS cache). Preserves dictionaries (`lst/`), rules (`rules/`), and reports (`reports/`), and leaves the LLM session (`session.json`) untouched.
+- `delete all` — wipes all operational data (machines, domains, users/credentials/passwords/hashes/tickets, people, shells, navigations, POCs, cache, mDNS cache). Preserves dictionaries (`lst/`), rules (`rules/`), and reports (`reports/`), and leaves the LLM session (`session.json`) untouched.
 
 **Context injection:**
 - `check_status` tool provides a machine/domain overview and inventory counts.
@@ -1379,7 +1439,7 @@ Use check_status for details, check_inventory for inventory.
 
 This gives the LLM a snapshot of available targets. After the first injection, `_context_injected` is set to `True` and `_inject_context()` returns immediately on all subsequent calls — zero overhead.
 
-**`_build_model_context()`** now returns only machine IPs/IDs and domain names in a single line (~50-200 tokens). The heavy per-machine SQLite queries (ports, banners, web services) and inventory details (users, credentials, hashes, evidence, shells, dictionaries, rules, POCs) are no longer injected — the LLM uses tools (`check_status`, `check_inventory`, `check_machine`, `check_domain`) to query them on demand.
+**`_build_model_context()`** now returns only machine IPs/IDs and domain names in a single line (~50-200 tokens). The heavy per-machine SQLite queries (ports, banners, web services) and inventory details (users, credentials, hashes, navigations, shells, dictionaries, rules, POCs) are no longer injected — the LLM uses tools (`check_status`, `check_inventory`, `check_machine`, `check_domain`) to query them on demand.
 
 The `reset` command clears `_llm_messages`, resets `_context_injected = False` and `_total_api_tokens = 0`, rotates the opencode ids (`_llm_session_id`/`_llm_project_id`/`_llm_request_id`), clears the cache, and deletes the persisted session (`_clear_session()`), so the next prompt re-injects the current state snapshot.
 
@@ -1394,7 +1454,7 @@ The `reset` command clears `_llm_messages`, resets `_context_injected = False` a
 | SQLite queries per injection | ~100+ (N+1 per machine/domain) | 1 (in-memory `store.get_all()` + `os.listdir`) |
 | Duplicate delta filtering | List comprehension on every change | Not needed |
 
-**`check_status`** (new tool) provides the detailed state overview that `_build_model_context()` used to include: machine IPs with hostname, device type, domain, and port counts; all domain names; inventory counts (users, credentials, passwords, hashes); evidence sessions; shell sessions; dictionary/rule/POC file counts. Use `check_machine` or `check_domain` for per-target details.
+**`check_status`** (new tool) provides the detailed state overview that `_build_model_context()` used to include: machine IPs with hostname, device type, domain, and port counts; all domain names; inventory counts (users, credentials, passwords, hashes); navigations; shell sessions; dictionary/rule/POC file counts. Use `check_machine` or `check_domain` for per-target details.
 
 This mechanism is **shared** between agent and consultor modes via the shared `self._llm_messages` list.
 

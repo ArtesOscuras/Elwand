@@ -7,7 +7,7 @@ import tkinter as tk
 from datetime import datetime
 from .base import BaseView
 from src.shells import shell_db, send_command, send_raw
-from src.elwand_paths import evidence_dir as _evidence_dir
+from src.elwand_paths import navigations_dir as _navigations_dir
 
 MUTED = "#888888"
 BRIGHT = "#ffffff"
@@ -67,7 +67,7 @@ class _RecordDialog(tk.Toplevel):
         super().__init__(parent)
         self.result = None
 
-        self.title("Record Shell Evidence")
+        self.title("Record Shell Session")
         windowing.size_dialog(self, 420, 160)
         self.configure(bg="#111111")
 
@@ -82,11 +82,11 @@ class _RecordDialog(tk.Toplevel):
         self.rowconfigure(3, weight=1)
 
         tk.Label(
-            self,             text="Evidence name:", font=fonts.view_font(11),
+            self,             text="Name:", font=fonts.view_font(11),
             fg=BRIGHT, bg="#111111",
         ).grid(row=0, column=0, sticky="w", padx=15, pady=(15, 0))
         tk.Label(
-            self,             text="(name for the evidence folder)", font=fonts.view_font(9),
+            self,             text="(name for the recording folder)", font=fonts.view_font(9),
             fg=MUTED, bg="#111111",
         ).grid(row=1, column=0, sticky="w", padx=15, pady=(0, 5))
 
@@ -113,8 +113,8 @@ class _RecordDialog(tk.Toplevel):
             self.destroy()
 
 
-def _evidence_dir_local():
-    return str(_evidence_dir())
+def _navigations_dir_local():
+    return str(_navigations_dir())
 
 
 def _sanitize(name):
@@ -242,7 +242,7 @@ class ShellDetailView(BaseView):
         bar.grid(row=2, column=0, sticky="ew", padx=(200, 200), pady=(0, 10))
 
         self._record_btn = tk.Label(
-            bar, text="  Record evidence  ",
+            bar, text="  Record shell  ",
             bg="#222222", fg=BRIGHT,
             font=fonts.view_font(10), relief=tk.FLAT, bd=0,
             padx=15, pady=6, cursor="",
@@ -824,7 +824,7 @@ class ShellDetailView(BaseView):
 
     def _start_recording(self, name):
         self._record_name = _sanitize(name)
-        base = _evidence_dir_local()
+        base = _navigations_dir_local()
         self._record_tdir = os.path.join(base, self._record_name)
         os.makedirs(self._record_tdir, exist_ok=True)
         self._recording = True
@@ -832,7 +832,7 @@ class ShellDetailView(BaseView):
 
         s = shell_db.get_session(self._sid)
         meta = {
-            "type": "shell_evidence",
+            "type": "shell_recording",
             "name": name,
             "shell_id": self._sid,
             "shell_ip": s["ip"] if s else "",
@@ -870,7 +870,7 @@ class ShellDetailView(BaseView):
             )
         else:
             self._record_btn.config(
-                text="  Record evidence  ",
+                text="  Record shell  ",
                 fg=BRIGHT, bg="#222222",
             )
 

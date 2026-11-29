@@ -108,11 +108,11 @@ class WebRecorderDialog(tk.Toplevel):
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=15, pady=(15, 10))
 
         tk.Label(
-            self, text="Evidence name", font=fonts.view_font_bold(11),
+            self, text="Navigation name", font=fonts.view_font_bold(11),
             fg=FG, bg=BG,
         ).grid(row=1, column=0, sticky="w", padx=15, pady=(5, 0))
         tk.Label(
-            self, text="(name for the evidence folder)", font=fonts.view_font(9),
+            self, text="(name for the navigation folder)", font=fonts.view_font(9),
             fg=FG_DIM, bg=BG,
         ).grid(row=2, column=0, sticky="w", padx=15, pady=(0, 5))
 
@@ -218,7 +218,7 @@ class WebRecorderDialog(tk.Toplevel):
     def _start(self):
         name = self._name_var.get().strip()
         if not name:
-            self._name_feedback.config(text="Evidence name is required")
+            self._name_feedback.config(text="Navigation name is required")
             return
         self._name_feedback.config(text="")
         target = self._url_var.get().strip()

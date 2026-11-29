@@ -1,5 +1,6 @@
 import json
 import threading
+from collections import deque
 
 try:
     from websocket import create_connection
@@ -18,6 +19,9 @@ class CDPClient:
         self._ws.settimeout(3)
         self._msg_id = 0
         self._lock = threading.Lock()
+        # Events that arrive while a synchronous call() is waiting are queued
+        # here instead of being dropped, so the recording keeps every event.
+        self._pending = deque()
 
     def send(self, method, params=None):
         with self._lock:
@@ -41,12 +45,18 @@ class CDPClient:
             if resp is None:
                 return None
             if resp.get("id") == msg_id:
+                if "error" in resp:
+                    return None
                 return resp.get("result")
-            if "error" in resp:
-                return None
+            if "id" not in resp:
+                # A CDP event interleaved with the call: keep it for events().
+                self._pending.append(resp)
 
     def events(self):
         while True:
+            if self._pending:
+                yield self._pending.popleft()
+                continue
             try:
                 data = self._ws.recv()
                 if data is None:
