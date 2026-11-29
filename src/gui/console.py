@@ -13,6 +13,7 @@ FG_CONSULTOR = "#e6b422"
 FG_AGENT = "#5ba3ec"
 BG = "#000000"
 BG_INPUT = "#111111"
+USER_BG = "#1f1f1f"
 SUCCESS = "#00cc66"
 TITLE_COLOR = "#ffffff"
 INFO_COLOR = "#888888"
@@ -149,6 +150,13 @@ class Console(tk.Frame):
         self.output_area.vbar.configure(bg="#333333", troughcolor="#1a1a1a", activebackground="#555555",
                                          width=10, borderwidth=0, highlightthickness=0, elementborderwidth=0)
         self._md_renderer = MarkdownRenderer(self.output_area, self._font_size)
+        # User input blocks (Elwand commands, !system and agent/consultor
+        # prompts) get a grey background like opencode; model output stays on
+        # the black console. The trailing newline is tagged too so Tk paints
+        # the bar across the whole line.
+        self.output_area.tag_configure(
+            "user_block", background=USER_BG, foreground=FG,
+            lmargin1=10, lmargin2=10, rmargin=10, spacing1=3, spacing3=3)
 
         input_frame = tk.Frame(self, bg=BG_INPUT)
         input_frame.columnconfigure(0, weight=0)
@@ -423,6 +431,26 @@ class Console(tk.Frame):
     def writeln(self, text="", color=None):
         self.write(text + "\n", color)
 
+    def user_prompt(self, prefix, text, color=FG):
+        """Write one user input block with the grey background."""
+        if not self.winfo_exists():
+            return
+        if self._live_active:
+            self.clear_live_status()
+        self.output_area.config(state=tk.NORMAL)
+        self.flush_markdown()
+        is_at_bottom = self.output_area.yview()[1] >= 1.0
+        color_tag = f"color_{id(color)}"
+        self.output_area.tag_configure(color_tag, foreground=color)
+        self.output_area.insert(tk.END, prefix, ("user_block", color_tag))
+        self.output_area.insert(tk.END, text, "user_block")
+        self.output_area.insert(tk.END, "\n", "user_block")
+        self._segments.append((prefix, {"__user__": color}))
+        self._segments.append((text + "\n", "__user__"))
+        if is_at_bottom:
+            self.output_area.see(tk.END)
+        self.output_area.config(state=tk.DISABLED)
+
     def _blank_line_if_needed(self):
         try:
             content = self.output_area.get("1.0", "end-1c")
@@ -527,6 +555,13 @@ class Console(tk.Frame):
                 table_buffered = False
             if isinstance(color, dict) and "__tool__" in color:
                 self._insert_tool_line(text, color["__tool__"], record=False)
+            elif isinstance(color, dict) and "__user__" in color:
+                prefix_color = color["__user__"]
+                tag = f"color_{id(prefix_color)}"
+                self.output_area.tag_configure(tag, foreground=prefix_color)
+                self.output_area.insert(tk.END, text, ("user_block", tag))
+            elif color == "__user__":
+                self.output_area.insert(tk.END, text, "user_block")
             elif is_md:
                 if self._markdown_enabled():
                     table_buffered = self._insert_markdown(text) is True
@@ -810,20 +845,19 @@ class Console(tk.Frame):
     def _execute(self, raw):
         if raw.startswith("!"):
             cmd = raw[1:].strip()
-            self.writeln(f"! {cmd}", color=FG)
+            self.user_prompt("! ", cmd, color=FG)
             if self._system_handler and cmd:
                 self._system_handler(cmd)
             return
 
         if self._mode_handler:
             self._blank_line_if_needed()
-            self.write("User prompt > ", color=self._mode_fg)
-            self.writeln(raw, color=FG)
+            self.user_prompt("User prompt > ", raw, color=self._mode_fg)
             self.writeln("")
             self._mode_handler(raw)
             return
 
-        self.writeln(f"Elwand> {raw}", color=FG)
+        self.user_prompt("Elwand> ", raw, color=FG)
 
         parts = raw.split()
         cmd = parts[0].lower()

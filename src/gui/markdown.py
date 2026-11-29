@@ -14,6 +14,7 @@ MD_HR = "#808080"
 MD_FENCE = "#888888"
 MD_CODEBLOCK_BG = "#1e1e1e"
 MD_TABLE = "#888888"
+MD_HEADER = "#5ba3ec"
 
 _HEADER_RE = re.compile(r'^(#{1,6})\s+(.*)$')
 _FENCE_RE = re.compile(r'^(\s*)```')
@@ -24,7 +25,6 @@ _ENUM_RE = re.compile(r'^(\s*)(\d+[.)])\s+(.*)$')
 _TABLE_ROW_RE = re.compile(r'^\s*\|')
 _MD_TOKEN_RE = re.compile(r'(`[^`]+`|\*\*[^*]+\*\*|(?<!\w)__[^_]+__(?!\w)|\*[^*\s][^*]*\*|(?<!\w)_[^_\s][^_]*_(?!\w)|\[[^\]]+\]\([^)]+\))')
 
-_HEADER_DELTAS = {1: 8, 2: 6, 3: 4, 4: 2, 5: 1, 6: 0}
 
 
 class MarkdownRenderer:
@@ -45,12 +45,11 @@ class MarkdownRenderer:
         else:
             bold_font = (fonts.family_bold(), fs, "bold")
         self.text.tag_configure("md_bold", font=bold_font, foreground=FG)
-        for level, delta in _HEADER_DELTAS.items():
-            if self._named:
-                h_font = fonts.view_font_bold(fs + delta)
-            else:
-                h_font = (fonts.family_bold(), fs + delta, "bold")
-            self.text.tag_configure(f"md_h{level}", font=h_font, foreground=FG)
+        # Headers keep the body size (opencode style): bold plus an accent
+        # colour instead of growing every level, which wasted vertical space.
+        for level in range(1, 7):
+            self.text.tag_configure(f"md_h{level}", font=bold_font,
+                                    foreground=MD_HEADER)
         self.text.tag_configure("md_code", foreground=MD_CODE)
         self.text.tag_configure("md_emph", foreground=MD_EMPH)
         self.text.tag_configure("md_blockquote", foreground=MD_BLOCKQUOTE)

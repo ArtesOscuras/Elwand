@@ -5266,8 +5266,24 @@ class App(tk.Tk):
         self.console.reset_markdown_state()
         buf = [""]
         first = [True]
+        gap = [False]
         def _clean(text):
             return clean_fn(text) if clean_fn else text
+        def _emit_line(text):
+            if not text.strip():
+                # Keep paragraph breaks (opencode style) but drop leading
+                # blanks and collapse runs down to a single empty line.
+                if first[0] or gap[0]:
+                    return
+                gap[0] = True
+                self._safe_after(lambda: display(""))
+                return
+            gap[0] = False
+            if first[0]:
+                first[0] = False
+                self._safe_after(lambda l=text: self.console.role_mark(l, color))
+            else:
+                self._safe_after(lambda l=text: display(l))
         def _emit(delta):
             if getattr(self, '_closing', False):
                 return
@@ -5276,26 +5292,17 @@ class App(tk.Tk):
                 return
             lines = buf[0].split("\n")
             for line in lines[:-1]:
-                text = _clean(line).rstrip()
-                if text.strip():
-                    if first[0]:
-                        first[0] = False
-                        self._safe_after(lambda l=text: self.console.role_mark(l, color))
-                    else:
-                        self._safe_after(lambda l=text: display(l))
+                _emit_line(_clean(line).rstrip())
             buf[0] = lines[-1]
         def _flush():
             if getattr(self, '_closing', False):
                 return
-            text = _clean(buf[0]).rstrip()
-            if text.strip():
-                if first[0]:
-                    first[0] = False
-                    self._safe_after(lambda l=text: self.console.role_mark(l, color))
-                else:
-                    self._safe_after(lambda l=text: display(l))
+            pending = _clean(buf[0]).rstrip()
+            if pending.strip():
+                _emit_line(pending)
             buf[0] = ""
             first[0] = True
+            gap[0] = False
             self._safe_after(lambda: self.console.flush_markdown())
         return _emit, _flush
 
