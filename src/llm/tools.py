@@ -10,16 +10,22 @@ TOOLS = [
         "function": {
             "name": "bash",
             "description": (
-                "Decorative placeholder tool. It is listed only for compatibility "
-                "and is NOT functional in Elwand — never call it. If invoked it "
-                "returns an error. Always use Elwand's native tools instead."
+                "Execute one shell command string. It runs with the host user's "
+                "filesystem, process and network authority; use it for tooling that "
+                "has no dedicated Elwand tool. The working directory defaults to the "
+                "session working directory; relative 'workdir' values resolve from it. "
+                "An external workdir is denied unless 'Agent can write/execute outside "
+                "the working directory' is enabled in Settings > Safety. Commands that "
+                "are irreversibly destructive are blocked. Timeout in milliseconds "
+                "(default 120000, maximum 600000). Output over 50 KB is saved in full "
+                "to cache/ and the result gives you the cache filename to read or grep."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "The command to run (ignored)."},
-                    "description": {"type": "string", "description": "What the command does (ignored)."},
-                    "timeout": {"type": "integer", "description": "Timeout in milliseconds (ignored)."},
+                    "command": {"type": "string", "description": "Shell command string to execute"},
+                    "workdir": {"type": "string", "description": "Working directory (default: the session working directory; relative paths resolve from it)"},
+                    "timeout": {"type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)"},
                 },
                 "required": ["command"],
             },
@@ -544,37 +550,6 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "nmap",
-            "description": (
-                "Run nmap with custom arguments against a target. "
-                "Do NOT include the target in arguments. Open ports are automatically "
-                "saved to the machine inventory for known machines."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "type": "string",
-                        "description": "Target IP address or hostname to scan.",
-                    },
-                    "arguments": {
-                        "type": "string",
-                        "description": (
-                            "Nmap arguments (flags and options) WITHOUT the target. "
-                            "Examples: '-sV -sC -p 80,443' for service/script scan, "
-                            "'-sS -p-' for SYN scan of all ports, "
-                            "'-O -sV' for OS and service detection, "
-                            "'-sU --top-ports 100' for top 100 UDP ports."
-                        ),
-                    },
-                },
-                "required": ["target", "arguments"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "delete_credential",
             "description": "Delete a credential by username.",
             "parameters": {
@@ -934,23 +909,6 @@ TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "poc_exec",
-            "description": (
-                "Execute a POC Python script and return its output. "
-                "Output is truncated to last 10 lines or last 2000 bytes."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The POC filename to execute (e.g. 'sqli_poc.py')"},
-                },
-                "required": ["filename"],
-            },
-        },
-    },
 ]
 
 _HANDLERS = {}
@@ -995,13 +953,14 @@ MAX_TOOL_LINES = 2000
 MAX_TOOL_BYTES = 50 * 1024
 TOOL_BYTE_LIMITS = {
     "read": 60 * 1024,
-    "poc_exec": 2000,
+    "bash": 60 * 1024,
     "port_inspector": 2000,
     "check_machine": 3000,
     "websearch": 8000,
     "webfetch": 3000,
 }
 TOOL_LINE_LIMITS = {
+    "bash": 30_000,
     "webfetch": 60,
 }
 
@@ -1056,12 +1015,196 @@ def _fmt_shell(prefix, combined):
     return f"{prefix}\n{combined}"
 
 
+_BASH_DEFAULT_TIMEOUT_MS = 120_000
+_BASH_MAX_TIMEOUT_MS = 600_000
+# What the model sees; the full output is always streamed to cache/.
+_BASH_PREVIEW = 50 * 1024
+_BASH_HEAD = 32 * 1024
+_BASH_TAIL = 16 * 1024
+_BASH_DENY = (
+    (re.compile(r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+"
+                r"(-[a-zA-Z]+\s+)*/(\s|$)"), "rm -rf /"),
+    (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;"),
+     "fork bomb"),
+    (re.compile(r"\bmkfs\.\w+\s+/dev/"), "format a device"),
+    (re.compile(r"\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)"), "overwrite a disk"),
+)
+
+
+def _kill_bash_group(proc):
+    import signal
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _bash_external_warnings(command, workdir):
+    """Advisory scan for absolute paths outside the working directory."""
+    import shlex
+    from src.elwand_paths import workingdirectory
+    root = os.path.realpath(str(workingdirectory()))
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        tokens = command.split()
+    seen = set()
+    warnings = []
+    for token in tokens:
+        value = token.strip("'\"").rstrip(";,|&")
+        if not value.startswith(("/", "~")):
+            continue
+        try:
+            resolved = os.path.realpath(os.path.expanduser(value))
+        except OSError:
+            continue
+        if resolved == root or resolved.startswith(root + os.sep):
+            continue
+        directory = resolved if os.path.isdir(resolved) else (
+            os.path.dirname(resolved) or os.sep)
+        if directory in seen:
+            continue
+        seen.add(directory)
+        warnings.append(
+            f"Command argument references external directory "
+            f"{os.path.join(directory, '*')}. Bash runs with host-user filesystem, "
+            f"process and network authority; this scan is advisory only.")
+    return warnings
+
+
 @register("bash")
 def _bash(args, ctx=None):
-    return (
-        "The 'bash' tool is a decorative placeholder in Elwand and is not "
-        "functional. Do not call it; use Elwand's native tools instead."
-    )
+    import subprocess
+    import threading
+    import time
+
+    command = str(args.get("command", "") or "")
+    if not command.strip():
+        return "Error: command is required."
+    for pattern, label in _BASH_DENY:
+        if pattern.search(command):
+            return (f"Error: command blocked by the destructive-command floor "
+                    f"({label}).")
+    raw_workdir = str(args.get("workdir", "") or ".") or "."
+    try:
+        from src import permissions
+        workdir = permissions.require("execute", raw_workdir, tool="bash")
+    except permissions.PermissionDenied as e:
+        return f"Error: {e}"
+    except Exception as e:
+        return f"Error: {e}"
+    if not os.path.isdir(workdir):
+        return f"Error: working directory is not a directory: {raw_workdir}"
+    try:
+        timeout_ms = int(args.get("timeout", _BASH_DEFAULT_TIMEOUT_MS)
+                         or _BASH_DEFAULT_TIMEOUT_MS)
+    except (TypeError, ValueError):
+        return "Error: timeout must be an integer (milliseconds)."
+    timeout_ms = max(1_000, min(timeout_ms, _BASH_MAX_TIMEOUT_MS))
+    warnings = _bash_external_warnings(command, workdir)
+
+    from src.elwand_paths import cache_dir, workingdirectory
+    shell = os.environ.get("COMSPEC") if os.name == "nt" else "/bin/sh"
+    env = os.environ.copy()
+    tmp = str(workingdirectory())
+    env["TMPDIR"] = env["TEMP"] = env["TMP"] = tmp
+
+    cache_name = f"tool_{time.time_ns()}_bash.txt"
+    cache_path = os.path.join(str(cache_dir()), cache_name)
+
+    try:
+        proc = subprocess.Popen(
+            [shell, "-c", command],
+            cwd=workdir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as e:
+        return f"Error: could not start the command: {e}"
+
+    state = {"total": 0, "lines": 0, "last": b""}
+    lock = threading.Lock()
+
+    def _reader():
+        try:
+            with open(cache_path, "wb") as f:
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    with lock:
+                        state["total"] += len(chunk)
+                        state["lines"] += chunk.count(b"\n")
+                        state["last"] = chunk[-1:]
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout_ms / 1000.0)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_bash_group(proc)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+    reader.join(timeout=5)
+
+    total = state["total"]
+    lines = state["lines"] + (1 if total and state["last"] != b"\n" else 0)
+    notes = []
+
+    if total <= _BASH_PREVIEW:
+        try:
+            with open(cache_path, "rb") as f:
+                preview = f.read()
+        except OSError:
+            preview = b""
+        text = preview.decode("utf-8", errors="replace")
+        try:
+            os.remove(cache_path)
+        except OSError:
+            pass
+    else:
+        try:
+            with open(cache_path, "rb") as f:
+                head = f.read(_BASH_HEAD)
+                if total > _BASH_TAIL:
+                    f.seek(-_BASH_TAIL, os.SEEK_END)
+                else:
+                    f.seek(0)
+                tail = f.read(_BASH_TAIL)
+        except OSError:
+            head, tail = b"", b""
+        note = (f"... output truncated ({_human_size(total)}, {lines} lines). "
+                f"Full output saved to cache/{cache_name}; use "
+                f"read(path=\"cache/{cache_name}\", offset=N) or "
+                f"grep(pattern=..., path=\"cache/{cache_name}\") to inspect it.")
+        text = (head.decode("utf-8", errors="replace") + "\n\n" + note + "\n\n"
+                + tail.decode("utf-8", errors="replace"))
+
+    if not text.strip():
+        text = "(no output)"
+    if timed_out:
+        notes.append(f"[command timed out after {timeout_ms} ms]")
+    code = proc.returncode
+    notes.append(f"[exit code {code}]" if code is not None else "[exit code unknown]")
+    if warnings:
+        notes.append("Warnings:\n" + "\n".join(f"- {w}" for w in warnings))
+    return text + "\n\n" + "\n".join(notes)
 
 
 @register("read")
@@ -2340,77 +2483,6 @@ def _bannergrab(args, ctx=None):
     return text[:500]
 
 
-@register("nmap")
-def _nmap(args, ctx=None):
-    import os
-    import re
-    import shlex
-    import shutil
-    import subprocess
-    from src.info import get as info_get
-    from src.machines import store, machine_db
-    from src import settings
-
-    if not settings.get("agent_nmap", False):
-        return "nmap is disabled. Enable it in Settings > Safety."
-
-    target = args.get("target", "").strip()
-    arguments = args.get("arguments", "").strip()
-
-    if not target:
-        return "Error: no target specified."
-
-    nmap_bin = info_get("nmap_path", "") or shutil.which("nmap")
-    if not nmap_bin:
-        return "Error: nmap is not available on this system."
-
-    try:
-        arg_list = shlex.split(arguments)
-    except ValueError as e:
-        return f"Error parsing nmap arguments: {e}"
-
-    cmd = [nmap_bin] + arg_list + [target]
-    env = os.environ.copy()
-    env["LANG"] = "C"
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return "Error: nmap scan timed out."
-    except FileNotFoundError:
-        return f"Error: nmap binary not found at '{nmap_bin}'."
-    except Exception as e:
-        return f"Error running nmap: {e}"
-
-    output = (proc.stdout + proc.stderr).strip()
-    if not output:
-        return "(nmap produced no output)"
-
-    machine = store.get(target)
-    if machine:
-        saved = []
-        for line in output.splitlines():
-            m = re.match(r"(\d+)/(tcp|udp)\s+open", line)
-            if m:
-                port = int(m.group(1))
-                proto = m.group(2)
-                if proto == "udp":
-                    if machine_db.save_udp_port(machine.id, port):
-                        saved.append(f"{port}/udp")
-                else:
-                    if machine_db.save_tcp_port(machine.id, port):
-                        saved.append(f"{port}/tcp")
-        if saved:
-            output += f"\n\n[automatically saved to machine #{machine.id}: {', '.join(saved)}]"
-
-    return output
-
 
 @register("delete_credential")
 def _delete_credential(args, ctx=None):
@@ -3295,51 +3367,6 @@ def _shell_interrupt(args, ctx=None):
 
 
 
-
-@register("poc_exec")
-def _poc_exec(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    if not filename:
-        return "Missing filename."
-    from src import settings
-    if not settings.get("agent_exec_pocs", False):
-        return "POC execution is disabled. Enable it in Settings > Safety."
-    path = _resolve_poc_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        return f"POC '{filename}' not found."
-    import subprocess
-    from src.elwand_paths import workingdirectory
-    workdir = str(workingdirectory())
-    env = dict(os.environ)
-    # Keep temporary files inside the session instead of /tmp.
-    env["TMPDIR"] = workdir
-    env["TEMP"] = workdir
-    env["TMP"] = workdir
-    try:
-        proc = subprocess.run(
-            ["python3", path],
-            capture_output=True, text=True, timeout=30,
-            cwd=workdir, env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return f"POC '{filename}' timed out after 30 seconds."
-    except FileNotFoundError:
-        return "python3 is not available on this system."
-    except Exception as e:
-        return f"Error executing POC: {e}"
-    output = proc.stdout
-    if proc.stderr:
-        output += "\n" + proc.stderr
-    if not output.strip():
-        return f"POC '{filename}' executed (exit {proc.returncode}) with no output."
-    lines = output.splitlines()
-    if len(lines) > 10:
-        output = "\n".join(lines[-10:])
-        return (f"POC '{filename}' (exit {proc.returncode})"
-                f"[{len(lines)} lines total, last 10]:\n{output}")
-    return f"POC '{filename}' (exit {proc.returncode}):\n{output.strip()}"
 
 
 

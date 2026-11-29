@@ -5194,8 +5194,8 @@ class App(tk.Tk):
                 return "wrote file"
             if name == "edit":
                 return _one(result.split("\n", 1)[0])
-            if name == "poc_exec":
-                return f"poc {len(result)} chars"
+            if name == "bash":
+                return _one(result.split("\n", 1)[0]) if result else "no output"
             if name == "port_inspector":
                 return "inventoried"
             text = _one(result)

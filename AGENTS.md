@@ -444,9 +444,10 @@ agent tools use (`read`/`grep`/`glob` for resolution, `write`/`edit` through
 * `evaluate` / `is_inside` / `write_allowed` / `execute_allowed` — non-raising
   helpers; `set_audit(cb)` registers an audit callback.
 
-`poc_exec` already runs with `cwd` = working directory and `TMPDIR`/`TEMP`/`TMP`
-pointing at it, so POCs (and the temporary files of the tools they run) stay inside
-the session instead of the launch directory or `/tmp`. The `<env>` block sent to
+`bash` runs with `cwd` = the working directory (or a `workdir` inside it) and
+`TMPDIR`/`TEMP`/`TMP` pointing at the working directory, so temporary files stay
+inside the session instead of `/tmp`. External workdirs and external writes are
+gated by `agent_write_exec_outside`. The `<env>` block sent to
 the `op-big-pickle` provider reports the same path, and the agent context
 (`_build_model_context`) includes it for every provider.
 
@@ -1030,7 +1031,7 @@ The provider editor lives in `src/gui/dialogs/settings.py` as the module-level `
 
 ### Agent Tool-Calling (`src/llm/client.py` → `chat_with_tools()`)
 
-The agent mode gives the LLM the ability to call **56 tool schemas** (55 functional tools plus the decorative `bash` placeholder, see below) that read and modify application state and trigger network operations. It is activated by cycling into agent mode with **Tab** (see "Console integration").
+The agent mode gives the LLM the ability to call **54 tool schemas** that read, write, execute and modify application state and trigger network operations. There are no decorative placeholders. It is activated by cycling into agent mode with **Tab** (see "Console integration").
 
 **Tool-calling loop** (fully streaming):
 
@@ -1060,9 +1061,9 @@ def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None,
 
 Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` variable. Each entry follows the `{"type": "function", "function": {...}}` format with `name`, `description`, and `parameters` (JSON Schema).
 
-**Decorative placeholder tool:** `bash` is **purely decorative** — it exists only so the declared tool list sent to the API mimics the opencode client (which lists `bash` first). It is **not functional and is not meant to be implemented until the execution layer exists**; its `description` says so, its handler (`_bash`) always returns a "not functional" message, and the system prompt warns the model never to call it. It is declared in `TOOLS` for both agent and consultor requests but is intentionally **not** in `CONSULTOR_TOOLS`. `read` is now a real tool (see Files below).
+`bash` is a real execution tool (see Files below) and is intentionally **not** in `CONSULTOR_TOOLS`.
 
-**55 functional tools** in eight categories:
+**54 functional tools** in eight categories:
 
 **Data tools** (23) — query and manipulate inventory, no `tool_context` needed:
 
@@ -1099,7 +1100,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `add_person` | Add a person to the people inventory (`first_name`, `last_name`, `company`, `domain`, `username`, `role`, `linkedin_url`, `source`, `interests`) |
 | `delete_person` | Delete a person by ID |
 
-**File tools** (5) — `read`/`grep`/`glob` are read-only (allowed in consultor) and `write`/`edit` mutate; no `tool_context` needed:
+**File tools** (6) — `read`/`grep`/`glob` are read-only (allowed in consultor), `write`/`edit` mutate and `bash` executes; no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
@@ -1108,6 +1109,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `glob` | Files by glob pattern (`*`, `?`, `**`) under `path`; absolute results, `limit` max 100. |
 | `write` | Create or overwrite a file (`path`, `content`), creating parent directories. An existing file MUST be read with `read` first and unchanged. Preserves an existing UTF-8 BOM and writes atomically (temp + `os.replace`, keeping the mode). Returns `Created/Wrote file successfully: <path>`. Outside the working directory it is denied unless `agent_write_exec_outside` is enabled (Settings > Safety). |
 | `edit` | Exact replacement in one file (`path`, `oldString`, `newString`, `replaceAll`). The file must exist and MUST be read first and unchanged; `oldString` must be non-empty and unique unless `replaceAll` is true; identical strings are rejected. Converts the replacement to the file's line endings, preserves BOM, writes atomically. Returns `Edited file successfully: <path>`, the replacement count and a diff preview. Same outside-directory policy as `write`. |
+| `bash` | Execute one shell command (`command`, optional `workdir`, `timeout` in ms). cwd defaults to the working directory; relative `workdir` values resolve from it; an external workdir requires `agent_write_exec_outside` (Settings > Safety). Timeout 120000 ms default, 600000 max. The model sees up to 50 KB (32 KB head + 16 KB tail when truncated); larger output is saved in full to `cache/` and the note names the cache file so the model can `read` or `grep` it. Irreversibly destructive commands (`rm -rf /`, fork bomb, `mkfs`, `dd` to a disk) are blocked. Absolute external path arguments produce advisory warnings. |
 
 Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` for write/edit):
 
@@ -1139,7 +1141,7 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 * `TOOL_BYTE_LIMITS["read"]` is 60 KB so a full 50 KB page is not re-truncated by
   `_bound_tool_output`.
 
-**Network tools** (10) — trigger operations, require `tool_context` (App instance):
+**Network tools** (9) — trigger operations, require `tool_context` (App instance):
 
 | Tool | Description |
 |---|---|
@@ -1152,7 +1154,6 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 | `nslookup` | DNS lookup on a hostname. Synchronous — returns resolved addresses directly |
 | `port_inspector` | Inspect a TCP port by sending service-specific probes. Synchronous — returns identified service banners directly |
 | `bannergrab` | Open a raw TCP connection to an IP:port and wait up to 2s for a banner/response. Synchronous — returns received data directly |
-| `nmap` | Run custom nmap scan with arbitrary arguments against a target. Returns raw output and auto-saves open ports to machine inventory. Disabled by default; respects the "Agent can run nmap" safety setting (Settings > Safety). |
 
 **Web tools** (3) — fetch URLs, search the web, and browse GitHub repos, no `tool_context` needed:
 
@@ -1189,12 +1190,6 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 | `shell_wait` | Wait for more output from a running shell command |
 | `shell_interrupt` | Interrupt a running shell command (sends Ctrl+C) |
 | `connect` | Connect to a remote machine via SSH, SFTP, FTP, or WinRM using stored credentials (protocol arg) |
-
-**POC tools** (1) — execute proof-of-concept scripts in `pocs/` (create and edit them with `write`/`edit`), no `tool_context` needed:
-
-| Tool | Description |
-|---|---|
-| `poc_exec` | Execute a POC Python script (`filename`) and return its output. Output truncated to last 5000 chars if too large. Respects the "Agent can execute POCs" safety setting. |
 
 Read tracking: `read` records the file in the generic `_file_reads` registry and, when the path is inside `pocs/`, in `_poc_reads`; `write`/`edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing. A module-level dict is the fallback when `tool_context` is `None`.
 
@@ -1263,7 +1258,7 @@ Reports are markdown documents (`.md`) that record findings. They are stored in 
 - Reports are created/overwritten with `write(path="reports/<file>.md", content)` and edited with `edit`; existing files must be read first. Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
 Read tracking: `read` records the file in `_file_reads` and, when the path is inside `reports/`, in `_report_reads`; `write`/`edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
 
-**Implementation details for POC tools** (`src/llm/tools.py`):
+**Implementation details for POC generation** (`src/llm/tools.py`):
 
 - `fetch_url()` uses `curl_cffi` (Chrome impersonation) with a Chrome 143 User-Agent.
 - On Cloudflare 403 challenges (`cf-mitigated: challenge` header), retries with `"opencode/Elwand"` User-Agent.
@@ -1352,7 +1347,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 | Tool | Byte Limit | Line Limit | Rationale |
 |------|:---:|:---:|---|
 | read | 60,000 | 2,000 | A page is capped at 50 KB; the headroom keeps the numbered page from being re-truncated by the generic limit |
-| poc_exec | 1,000 | default (2,000) | POC output is often repetitive; full file available in `pocs/` |
+| bash | 60,000 | 30,000 | The handler self-bounds to 50 KB (head + tail) and spills the full output to cache/; the limit only prevents a second truncation |
 | port_inspector | 2,000 | default | Service probes return verbose protocol banners |
 | websearch | 8,000 | default | ~20 results at ~300 bytes each; larger searches cache automatically |
 | check_machine | 3,000 | default | Machine info with banners; full data via `check_machine` again |
@@ -1546,7 +1541,7 @@ Every model tool call (agent and consultor) is logged by `App._make_tool_logger(
 [*]   [tool] <tool> <args> → <display summary> (~N tokens)
 ```
 
-- `_tool_display()` produces the summary: a few tools get a dedicated one (`webfetch`, `websearch`, `read`, `grep`, `glob`, `write`, `edit`, `poc_exec`, `port_inspector`); `check_*`/`list_repo` use their first line; the default collapses the whole result with `" ".join(str(result).split())`, truncated to 117 chars. **Never emit multi-line tool summaries.**
+- `_tool_display()` produces the summary: a few tools get a dedicated one (`webfetch`, `websearch`, `read`, `grep`, `glob`, `write`, `edit`, `bash`, `port_inspector`); `check_*`/`list_repo` use their first line; the default collapses the whole result with `" ".join(str(result).split())`, truncated to 117 chars. **Never emit multi-line tool summaries.**
 - `~N tokens` is the existing estimate `len(result) // 4` (the result is already bounded by `_bound_tool_output`).
 - `Console.tool(name, args, result, display, tokens)` writes the line at column 0 (no leading indent) and tags only the **tool name** (not the `*`). The name underlines on hover and is clickable on the disabled `Text`; clicking toggles **inline details immediately below the line, in the same console** (no separate window): `Parameters:` with the full JSON args and `Output:` with the result (capped at 50k chars, `... (truncated)` marker). Clicking the name again removes the details.
 - Details are inserted dynamically at the line end; the position is recomputed from the tool-name tag each time, so expanding an earlier line does not shift later tool lines' anchors.

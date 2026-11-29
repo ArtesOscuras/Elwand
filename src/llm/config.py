@@ -69,6 +69,26 @@ _REMOVED_TOOL_PHRASES = (
     ("delete_evidence, ", ""),
     ("Use `delete cache` or `delete_file(cache, filename)` to remove.",
      "Use `delete cache` to remove."),
+    ("- NOTE: the tools bash and read appear at the top of the tool list for "
+     "compatibility only. They are decorative and NOT functional in Elwand — "
+     "never call them. If invoked, they return an error. Always use Elwand's "
+     "native tools instead.\n", ""),
+    ("- NOTE: the tool bash appears at the top of the tool list for compatibility "
+     "only. It is decorative and NOT functional in Elwand — never call it. If "
+     "invoked, it returns an error. Always use Elwand's native tools instead.\n", ""),
+    ("- Nmap works slow, use it only when no other option available and only "
+     "against specific ports.\n", ""),
+    ("- POCs: poc_exec (create and edit them with write/edit).\n",
+     "- POCs: create and edit them with write/edit.\n"),
+    (", nmap.\n", ".\n"),
+    ("output over 1 MB is saved to cache/",
+     "output over 50 KB is saved in full to cache/"),
+    ("output capped at 1 MB with the full output saved to cache/ when larger",
+     "output capped at 50 KB with the full output saved to cache/ when larger"),
+    ("Output is capped at 1 MB; larger output is saved in full to cache/ and the "
+     "note says where.",
+     "Output is capped at 50 KB; larger output is saved in full to cache/ and the "
+     "note names the cache file."),
 )
 
 # Tool names replaced by the generic file tools (read/grep/glob).
@@ -106,7 +126,22 @@ _FILEPROMPT_BLOCK = (
     "- glob <pattern> [path, limit] lists files by pattern (supports '**').\n"
     "- Paths are relative to the working directory unless absolute; reading "
     "anywhere is allowed. Use read on cache/ files to expand a truncated tool "
-    "output. Execution (bash) is not available yet — never call it.\n\n"
+    "output.\n"
+    "- bash <command> [workdir, timeout] runs a shell command: 120 s default "
+    "(max 600 s), output capped at 50 KB with the full output saved to cache/ when "
+    "larger; an external workdir needs the Safety flag and destructive commands "
+    "are blocked.\n\n"
+)
+
+_BASH_PROMPT_BLOCK = (
+    "Execution:\n"
+    "- bash <command> [workdir, timeout] runs one shell command with the host "
+    "user's filesystem, process and network authority. The working directory "
+    "defaults to the session working directory; an external workdir is denied "
+    "unless 'Agent can write/execute outside the working directory' is enabled in "
+    "Settings > Safety. Timeout is 120000 ms by default (maximum 600000). Output "
+    "is capped at 50 KB; larger output is saved in full to cache/ and the note "
+    "names the cache file. Irreversibly destructive commands are blocked.\n\n"
 )
 
 _DEFAULTS = {
@@ -178,9 +213,6 @@ _DEFAULTS = {
             "list_interfaces, ping, dicma_* wordlist generation). Mutation, scanning, "
             "and attack tools are disabled in consultor mode.\n\n"
             "When in AGENT mode, available tool categories:\n"
-            "- NOTE: the tool bash appears at the top of the tool list for compatibility "
-            "only. It is decorative and NOT functional in Elwand — never call it. If "
-            "invoked, it returns an error. Always use Elwand's native tools instead.\n"
             "- Data: check_status (see all machines, domains, and counts), check_machine, "
             "check_domain, check_inventory, check_hash, check_shells, check_navigations, "
             "check_fuzz_results (query inventory); add/delete users, machines, domains, "
@@ -193,11 +225,14 @@ _DEFAULTS = {
             "use them to inspect the working directory, downloaded sources, loot and tool "
             "output. Read a file before overwriting or editing it; writing outside the "
             "working directory needs 'Agent can write/execute outside the working "
-            "directory' in Settings > Safety.\n"
+            "directory' in Settings > Safety. bash <command> [workdir, timeout] runs a "
+            "shell command (120 s default, 600 s max; external workdir needs the same "
+            "Safety flag; destructive commands are blocked; output over 50 KB is saved "
+            "in full to cache/ and the result names the cache file).\n"
             "- Network: list_interfaces, scan_interface, scan_ip, stop_scan, "
             "port_scan(tcp|udp) (returns common ports immediately then continues full "
             "scan in background — results via check_machine), ping, nslookup, "
-            "port_inspector, bannergrab, nmap.\n"
+            "port_inspector, bannergrab.\n"
             "- Web: websearch (20 results), webfetch (read URLs as markdown/raw; raw returns "
             "HTTP status, all headers, and first 60 lines of untouched body — full body saved to cache; "
             "markdown auto-strips navigation, footers, and cookie banners; auto-saves visited URL "
@@ -210,7 +245,7 @@ _DEFAULTS = {
             "- Infrastructure: listener(start|stop), connect(ssh|sftp|ftp|winrm), "
             "shell operations. Large tool outputs are saved to cache/; read them with "
             "read(path=\"cache/<file>\") and search them with grep.\n"
-            "- POCs: poc_exec (create and edit them with write/edit).\n"
+            "- POCs: create and edit them with write/edit.\n"
             "- Reports: create and edit them with write/edit.\n\n"
              "Tools usage:\n"
              "- Always invoke tools through the function calling API — never emit "
@@ -333,35 +368,19 @@ def load():
         prompts["system"] = prompts.pop("consultor")
     if "agent" in prompts:
         prompts.pop("agent", None)
-    # Keep the decorative-tools note in a system prompt persisted before the
-    # bash/read placeholder tools were added. Fresh installs get it from the
-    # defaults above.
     sys_prompt = prompts.get("system", "")
-    if sys_prompt and "decorative and NOT functional" not in sys_prompt:
-        sys_prompt = (
-            sys_prompt.rstrip()
-            + "\n\n- NOTE: the tools bash and read appear at the top of the tool "
-              "list for compatibility only. They are decorative and NOT functional "
-              "in Elwand — never call them. If invoked, they return an error. "
-              "Always use Elwand's native tools instead.\n"
-        )
     if sys_prompt:
         updated = sys_prompt
         for old_name, new_name in _RENAMED_TOOLS:
             updated = updated.replace(old_name, new_name)
         for old_name, new_name in _PROMPT_TOOL_RENAMES:
             updated = updated.replace(old_name, new_name)
-        updated = updated.replace(
-            "the tools bash and read appear at the top of the tool list for "
-            "compatibility only. They are decorative and NOT functional in Elwand "
-            "— never call them. If invoked, they return an error.",
-            "the tool bash appears at the top of the tool list for compatibility "
-            "only. It is decorative and NOT functional in Elwand — never call it. "
-            "If invoked, it returns an error.")
         if "grep <pattern>" not in updated:
             updated = updated.rstrip() + "\n\n" + _FILEPROMPT_BLOCK
         if "edit <path>" not in updated:
             updated = updated.rstrip() + "\n\n" + _WRITE_PROMPT_BLOCK
+        if "bash <command>" not in updated:
+            updated = updated.rstrip() + "\n\n" + _BASH_PROMPT_BLOCK
         if "Navigations:" not in updated:
             updated = updated.rstrip() + "\n\n" + _NAVIGATIONS_PROMPT
         if "Workspace layout:" not in updated:
