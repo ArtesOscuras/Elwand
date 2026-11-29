@@ -23,6 +23,33 @@ _NAVIGATIONS_PROMPT = (
     "recorded artifacts, not live pages: use webfetch for live content.\n\n"
 )
 
+# Workspace layout, shared by the default prompt and the migration that patches
+# prompts saved before the working directory existed.
+_WORKSPACE_PROMPT = (
+    "Workspace layout:\n"
+    "- Your working directory is the session's workingdirectory folder. Every file "
+    "you create goes there (at its root) unless it belongs in one of its subfolders.\n"
+    "- reports/ — reports, progress notes and findings documents. Keep "
+    "reports/progress.md updated with the objective, what you did, findings and "
+    "next steps; every session starts with that file.\n"
+    "- lst/ — ad-hoc wordlists/dictionaries generated for this session.\n"
+    "- rules/ — ad-hoc hashcat rules generated for this session.\n"
+    "- navigations/ — recorded browser navigations and shell recordings.\n"
+    "- pocs/ — proof-of-concept scripts, executables and tests.\n"
+    "- cache/ — large tool outputs (webfetch and others) saved by Elwand so you can "
+    "read them later.\n"
+    "- databases/, credentials/, handshakes/ and logs/ (outside the working "
+    "directory) plus session.json/meta.json are Elwand's internal state: never write "
+    "to them. Query and update that data through the tools.\n"
+    "- Never write under /tmp. Temporary files go in the working directory root.\n\n"
+)
+
+# Progress-file instruction patched into prompts saved before it existed.
+_PROGRESS_PROMPT = (
+    "- Progress tracking: every session starts with reports/progress.md; keep it "
+    "updated with the objective, what you did, findings and next steps.\n\n"
+)
+
 # Tool names removed by renames, patched in prompts saved by older versions.
 _RENAMED_TOOLS = (
     ("check_evidences", "check_navigations"),
@@ -187,6 +214,7 @@ _DEFAULTS = {
             "- report_read numbers lines as 'N: content'; do not include the 'N: ' prefix in report_edit old_string/new_string.\n"
             "- Use report_rename to rename a report.\n\n"
             + _NAVIGATIONS_PROMPT
+            + _WORKSPACE_PROMPT
         ),
         "investigate_interests": (
             "Research the interests of the person described below. "
@@ -265,6 +293,10 @@ def load():
             updated = updated.replace(old_name, new_name)
         if "Navigations:" not in updated:
             updated = updated.rstrip() + "\n\n" + _NAVIGATIONS_PROMPT
+        if "Workspace layout:" not in updated:
+            updated = updated.rstrip() + "\n\n" + _WORKSPACE_PROMPT
+        if "progress.md" not in updated:
+            updated = updated.rstrip() + "\n\n" + _PROGRESS_PROMPT
         sys_prompt = updated
     if sys_prompt:
         prompts["system"] = sys_prompt

@@ -57,7 +57,7 @@ This avoids having to run Elwand as root.
 
 ## Data stored
 
-Wordlists, databases, credentials, navigation recordings... are stored at:
+Wordlists, databases, credentials, navigation recordings and the session working directory are stored at:
 
 - `~/.local/share/elwand/` (default)
 

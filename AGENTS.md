@@ -388,7 +388,8 @@ All filesystem paths are defined in a single module. Never use `os.path.dirname(
 
 * **Package data** (bundled with pipx): `fonts_dir()`, `icons_dir()`, `hashcat_db()`, `logs_dir()`, `stock_lst_dir()`, `stock_rules_dir()`.
 * **Global** (shared by every work session): `settings_file()`, `models_catalog_file()`, `chrome_profile_dir()`, `antibot_profile_dir()`, `rt2800_*`, `global_lst_dir()`/`global_rules_dir()` (downloaded/shared dictionaries), `global_home()`.
-* **Per-session** (inside the active session dir): `databases_dir()`, `credentials_dir()`, `navigations_dir()`, `handshakes_dir()`, `cache_dir()`, `pocs_dir()`, `reports_dir()`, `runtime_logs_dir()`, `session_file()`, and the writable `lst_dir()`/`rules_dir()`.
+* **Per-session, internal** (session dir root, created on demand, never written by the agent): `databases_dir()`, `credentials_dir()`, `handshakes_dir()`, `runtime_logs_dir()`, `session_file()`.
+* **Per-session, working directory** (`workingdirectory()`, the agent's cwd): `reports_dir()`, `lst_dir()`, `rules_dir()`, `navigations_dir()`, `pocs_dir()`, `cache_dir()` — all resolve under `<session>/workingdirectory/`.
 * Dictionaries/rules resolve with `resolve_lst(name)` / `resolve_rules(name)` (session → shared → bundled stock), list with `list_lst()` / `list_rules()` (name → `"stock"`/`"session"`), and delete with `delete_lst()` / `delete_rule()` (session files only; bundled/stock files are never removed). `browse_lst_dir()`/`browse_rules_dir()` pick a sensible initial directory for file choosers.
 * Runtime directories are created lazily with `os.makedirs(exist_ok=True)`.
 * Override the runtime root via the `ELWAND_HOME` environment variable.
@@ -401,13 +402,55 @@ All filesystem paths are defined in a single module. Never use `os.path.dirname(
 
 Elwand stores each engagement in an isolated **work session** directory. This keeps machines/domains/inventory/navigations/LLM conversation separate and makes save/restore/delete a directory operation.
 
-* Layout: `<global home>/sessions/<id>/` with `databases/`, `credentials/`, `navigations/`, `handshakes/`, `cache/`, `pocs/`, `reports/`, `logs/`, `lst/`, `rules/`, `session.json` (LLM) and `meta.json` (name/created/updated/target/notes).
+* Layout: `<global home>/sessions/<id>/` with the Elwand-internal state (`databases/`, `credentials/`, `handshakes/`, `logs/`, `session.json`, `meta.json`) and the agent's **working directory** `workingdirectory/` containing `reports/`, `lst/`, `rules/`, `navigations/`, `pocs/` and `cache/`. Internal dirs are created on demand; the working directory and its six subfolders are created with the session.
+* `create()` also seeds `workingdirectory/reports/progress.md` (`_seed_progress`, never overwrites) with the session name/id, target, creation date and the Objective / Progress / Findings / Next steps sections. Existing sessions are not backfilled; the system prompt asks the agent to keep the file updated.
+* `_migrate_layout(d)` moves legacy session folders (`reports/`, `lst/`, `rules/`, `navigations/`, `pocs/`, `cache/` at the session root, plus `evidence/` → `workingdirectory/navigations/`) into the new layout; `bootstrap()` applies it to every session and `set_active()` to the one being switched to. It merges without overwriting and is idempotent.
 * `src/sessions.py` (stdlib only) provides `bootstrap()`, `create(name)`, `list_sessions()`, `read_meta()`, `rename()`, `delete()`, `set_active()`, `get_active_id()`, `session_dir()`. The active id is persisted in `<global home>/active_session`.
 * `bootstrap()` (called early in `App.__init__`, before `load_mdns_cache()`/`store.load()`) ensures a session exists, applies it via `elwand_paths.set_session_dir()`, and best-effort migrates the old flat layout into a `default` session (moving only user-created dictionaries/rules; seeded stock copies are left behind). Sessions created without a custom name are named `new1`, `new2`, … (`create(None)`); a fresh install starts as `new1`.
 * Console (normalized with the other commands): `view session` opens the session list; `view session <id|name>` opens that session's detail view; `set session <id|name>` switches to that session (arg-2 autocomplete by custom name, names with spaces accepted); `add session [name]` creates a session (auto `new1`, `new2`, … when no name) and switches to it; `delete session <id|name> [force]` deletes (a **non-active** one directly, the **active** one only with `force` — creates a fresh session, switches to it and then deletes the old one; same busy guard, a failed/rejected switch removes the freshly created session). Only creating a session prints in green; everything else is grey. `view session`/`delete session` autocomplete inserts the session's **custom name** when unique (names with spaces are accepted; the args are joined).
 * Switch flow: save the current session (`store.save()`, `save_mdns_cache()`, `_save_session()`) → stop autosave → clear in-memory state (store/mdns/wifi) while still on the old paths → `sessions.set_active()` → reload store/mdns/LLM + mode/console → refresh views.
 * GUI (`src/gui/views/session_view.py`, view name `sessions`, nav item **Session**, first in `nav._ORDER`): lists sessions with the `session.png` icon, the custom name in white (bold for the active one) and the last update (`updated`, small grey) and a delete cross. Clicking a name opens a per-session **detail view** (`src/gui/views/session_detail.py`, registered as `session_<id>`) with the metadata (name/id/status/created/updated/target/notes/path) and **Switch session** / **Rename** / **Delete** / **← Back** buttons at the bottom (like other views); Rename opens a small modal name dialog and refreshes the detail + list. The list cross deletes directly. The detail switch is disabled while that session is active. Both views poll and expose `refresh()` (`App._refresh_session_view`); deleting a session removes its detail view.
 * Export/import (zip) is intentionally not implemented yet, but the per-directory layout is designed to allow it.
+
+---
+
+## Working Directory & Permissions (`src/permissions.py`)
+
+The agent's working directory is the active session's `workingdirectory/` folder
+(`elwand_paths.workingdirectory()`). Everything the model creates goes there: loose
+files at its root, and each artifact in its own subfolder (`reports/`, `lst/`,
+`rules/`, `navigations/`, `pocs/`, `cache/`). The session's `databases/`,
+`credentials/`, `handshakes/`, `logs/`, `session.json` and `meta.json` are
+Elwand-internal: the agent must never write to them (it reaches that data through
+the tools).
+
+`reports/progress.md` is seeded by `sessions.create()` as a living document
+(objective, progress, findings, next steps). It is a normal report file, so it
+shows up in the Reports view and can be read/edited like any other report; the
+system prompt tells the agent to keep it updated.
+
+`src/permissions.py` (pure Python, thread-safe, no tkinter) holds the policy that
+future read/write/execute tools must use:
+
+* `working_root()` / `resolve(path, base)` — canonical path, with `~` and relative
+  paths resolved from the working directory; symlinks are resolved, so a link
+  pointing outside is classified as external.
+* `require("read"|"write"|"execute", path, tool=..., reason=...)` — raises
+  `PermissionDenied`. **Read is allowed by default anywhere; write and execute are
+  allowed only inside the working directory and denied outside** (a user approval
+  layer will be added later on top of `require`).
+* `evaluate` / `is_inside` / `write_allowed` / `execute_allowed` — non-raising
+  helpers; `set_audit(cb)` registers an audit callback.
+
+`poc_exec` already runs with `cwd` = working directory and `TMPDIR`/`TEMP`/`TMP`
+pointing at it, so POCs (and the temporary files of the tools they run) stay inside
+the session instead of the launch directory or `/tmp`. The `<env>` block sent to
+the `op-big-pickle` provider reports the same path, and the agent context
+(`_build_model_context`) includes it for every provider.
+
+The system prompt has a `Workspace layout:` block explaining each folder; prompts
+saved by older versions get it (and the `Navigations:` block) appended by
+`src/llm/config.py load()` — same idempotent migration as `_RENAMED_TOOLS`.
 
 ---
 
@@ -834,7 +877,7 @@ commands and the agent tools are now all named **navigation(s)**.
 Navigations are stored under:
 
 ```
-~/.local/share/elwand/sessions/<id>/navigations/
+~/.local/share/elwand/sessions/<id>/workingdirectory/navigations/
 ```
 
 Layout of each recorded session (`"format": 2` in `session.json`):
@@ -1132,10 +1175,10 @@ Read tracking: `poc_read` records the resolved POC path and its `mtime_ns` in th
 
 **POC system overview:**
 
-POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonstrate security vulnerabilities or exploit techniques. They are stored in the `pocs/` directory under `~/.local/share/elwand/pocs/`.
+POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonstrate security vulnerabilities or exploit techniques. They are stored in the session working directory under `workingdirectory/pocs/`.
 
 **Directory and path resolution:**
-- `src/elwand_paths.py` — `pocs_dir()` returns `Path` to `~/.local/share/elwand/pocs/`, created lazily with `os.makedirs(exist_ok=True)`.
+- `src/elwand_paths.py` — `pocs_dir()` returns `Path` to `<session>/workingdirectory/pocs/`, created lazily with `os.makedirs(exist_ok=True)`.
 - Unlike `lst_dir()` and `rules_dir()`, `pocs_dir()` does not seed initial files from the package — POCs are created on-demand by the agent.
 
 **GUI integration:**
@@ -1172,10 +1215,10 @@ POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonst
 
 ### Reports System
 
-Reports are markdown documents (`.md`) that record findings. They are stored in the `reports/` directory under `~/.local/share/elwand/reports/` (created lazily, no package seeding). They can be created/edited manually through the GUI, or generated by the agent via the `report_write`/`report_read`/`report_edit`/`report_rename` tools.
+Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, written by `sessions.create()`). They can be created/edited manually through the GUI, or generated by the agent via the `report_write`/`report_read`/`report_edit`/`report_rename` tools.
 
 **Directory and path resolution:**
-- `src/elwand_paths.py` — `reports_dir()` returns `Path` to `~/.local/share/elwand/reports/`, created lazily.
+- `src/elwand_paths.py` — `reports_dir()` returns `Path` to `<session>/workingdirectory/reports/`, created lazily.
 
 **GUI integration:**
 - `ReportsView` (`src/gui/views/reports.py`) — lists report files with icon (`report.png`), size, and delete button (same poll-based pattern as `PocsView`). Has a **Back** button (→ `inventory`) and a **New** button that opens `ReportDialog` to create a report manually.
@@ -1278,7 +1321,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - All tool results pass through `_bound_tool_output()` in `src/llm/tools.py` before entering context
 - Checks two thresholds: byte limit and line limit
 - Per-tool byte limits in `TOOL_BYTE_LIMITS`; per-tool line limits in `TOOL_LINE_LIMITS`
-- If output exceeds limits, full content is saved to `~/.local/share/elwand/cache/` and a truncated preview is returned
+- If output exceeds limits, full content is saved to `<session>/workingdirectory/cache/` and a truncated preview is returned
 - The truncation marker includes the exact `read_cache("filename")` command to expand
 - Preview format: first half of lines (head) + truncation marker + last half of lines (tail)
 
@@ -1300,7 +1343,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - This is compression for summarization only — the original tool results in current messages are preserved
 
 **Cache System:**
-- Directory: `~/.local/share/elwand/cache/` (created lazily)
+- Directory: `<session>/workingdirectory/cache/` (created lazily)
 - Files named `tool_{timestamp}_{tool_name}.txt`
 - Cleaned on `reset` command or `delete cache`
 - Tools: `list_files(cache)` to list, `read_cache(filename, offset=1, limit=200)` to read, or `read_cache(filename, regex="pattern", context_before=2, context_after=10)` to search within cached files. Use `delete cache` or `delete_file(cache, filename)` to remove.

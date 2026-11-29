@@ -129,13 +129,22 @@ def is_valid_session_id(session_id):
     return age <= _MAX_ID_AGE_MS
 
 
+def _working_directory():
+    """The session working directory (falls back to the process cwd)."""
+    try:
+        from src.elwand_paths import workingdirectory
+        return str(workingdirectory())
+    except Exception:
+        try:
+            return os.getcwd()
+        except OSError:
+            return os.sep
+
+
 def env_block():
     """Return the ``<env>`` block the server expects in the system prompt."""
-    try:
-        cwd = os.getcwd()
-    except OSError:
-        cwd = os.sep
-    root = os.path.abspath(os.sep)
+    cwd = _working_directory()
+    root = cwd
     git = "no"
     probe = cwd
     while True:

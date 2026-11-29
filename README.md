@@ -60,7 +60,7 @@ In the console, `Tab` cycles between Normal, Consultor and Agent modes, and `hel
 
 ## Data and Sessions
 
-By default, Elwand stores its data in `~/.local/share/elwand/`. Each work session has its own directory, including databases, credentials, navigations, handshakes, POCs, reports, dictionaries, rules and AI conversation state.
+By default, Elwand stores its data in `~/.local/share/elwand/`. Each work session has its own directory: internal state (databases, credentials, handshakes, logs, AI conversation) plus a `workingdirectory/` for the agent, holding reports, dictionaries, rules, navigations, POCs and the tool-output cache.
 
 Set `ELWAND_HOME` to use a different runtime root.
 

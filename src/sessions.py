@@ -1,10 +1,12 @@
 """Workspace sessions: one isolated data root per engagement.
 
-A session is a directory under ``<global home>/sessions/<id>/`` holding all the
-operational data (databases, credentials, navigations, handshakes, cache, POCs,
-reports, logs and the LLM conversation). Global settings/assets (settings.json,
-llm.json, models catalog, bundled dictionaries/rules, browser profiles, the
-RT2800 driver) stay shared across sessions.
+A session is a directory under ``<global home>/sessions/<id>/`` holding the
+Elwand-internal state (databases, credentials, handshakes, logs, session.json)
+and the agent's working directory (``workingdirectory/``), with reports,
+dictionaries, rules, navigations, POCs and the tool-output cache inside it.
+Global settings/assets (settings.json, llm.json, models catalog, bundled
+dictionaries/rules, browser profiles, the RT2800 driver) stay shared across
+sessions.
 
 The active session is persisted in ``<global home>/active_session`` and applied
 to :mod:`src.elwand_paths` so every path helper resolves inside it.
@@ -22,12 +24,17 @@ import src.elwand_paths as paths
 
 _LOCK = threading.Lock()
 
-_LEGACY_DIRS = ("databases", "credentials", "handshakes",
-                "cache", "pocs", "reports", "logs")
-# Old flat-layout names whose content was renamed: legacy -> session subdir.
-_LEGACY_RENAMED_DIRS = {"evidence": "navigations"}
-_SESSION_SUBDIRS = ("databases", "credentials", "navigations", "handshakes",
-                    "cache", "pocs", "reports", "logs", "lst", "rules")
+# The agent's working directory and the artifact folders created with it.
+WORKING_DIR = "workingdirectory"
+_WORKING_SUBDIRS = ("reports", "lst", "rules", "navigations", "pocs", "cache")
+# Living document seeded with every new session.
+PROGRESS_FILE = "progress.md"
+# Elwand-internal state, kept outside the working directory and created on demand.
+_INTERNAL_DIRS = ("databases", "credentials", "handshakes", "logs")
+# Old flat-layout artifact names mapped into the working directory.
+_LEGACY_ARTIFACTS = {"evidence": "navigations"}
+# Flat-layout names that must be detected at the global home root.
+_LEGACY_ROOT_DIRS = _INTERNAL_DIRS + _WORKING_SUBDIRS
 
 
 def _root():
@@ -133,7 +140,7 @@ def set_active(session_id):
     d = session_dir(session_id)
     if not d.is_dir():
         raise ValueError(f"Session not found: {session_id}")
-    _migrate_navigations_dir(d)
+    _migrate_layout(d)
     paths.set_session_dir(d)
     _active_file().write_text(session_id)
     _touch(session_id)
@@ -146,14 +153,15 @@ def create(name=None, activate=True):
         sid = _gen_id(name)
         d = session_dir(sid)
         d.mkdir(parents=True, exist_ok=False)
-        for sub in _SESSION_SUBDIRS:
-            (d / sub).mkdir(exist_ok=True)
+        _ensure_layout(d)
+        created = _now()
         _write_meta(sid, {
             "name": name,
-            "created": _now(),
+            "created": created,
             "target": "",
             "notes": "",
         })
+        _seed_progress(d, sid, name, created)
     if activate:
         set_active(sid)
     return sid
@@ -198,35 +206,93 @@ def delete(session_id):
     shutil.rmtree(d)
 
 
-def _migrate_navigations_dir(d):
-    """Move a legacy ``evidence/`` store into ``navigations/`` in a session."""
-    old = d / "evidence"
-    if not old.is_dir():
+def _ensure_layout(d):
+    """Create the working directory and its artifact subfolders."""
+    working = d / WORKING_DIR
+    working.mkdir(parents=True, exist_ok=True)
+    for sub in _WORKING_SUBDIRS:
+        (working / sub).mkdir(exist_ok=True)
+    return working
+
+
+def _progress_template(session_id, name, created, target=""):
+    return f"""# Progress — {name}
+
+- Session: `{name}` (`{session_id}`)
+- Target: {target or "(not set)"}
+- Created: {created}
+
+## Objective
+
+- 
+
+## Progress
+
+- [ ] 
+
+## Findings
+
+- 
+
+## Next steps
+
+- 
+"""
+
+
+def _seed_progress(d, session_id, name, created, target=""):
+    """Create reports/progress.md for a new session (never overwrites)."""
+    path = d / WORKING_DIR / "reports" / PROGRESS_FILE
+    if path.exists():
+        return path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_progress_template(session_id, name, created, target))
+    except OSError:
+        return None
+    return path
+
+
+def _merge_into(src, dst):
+    """Move the entries of src into dst without overwriting; drop src if empty."""
+    if not src.is_dir():
         return False
-    new = d / "navigations"
-    new.mkdir(parents=True, exist_ok=True)
+    dst.mkdir(parents=True, exist_ok=True)
     moved = False
-    for item in list(old.iterdir()):
-        dst = new / item.name
-        if dst.exists():
+    for item in list(src.iterdir()):
+        target = dst / item.name
+        if target.exists():
             continue
         try:
-            shutil.move(str(item), str(dst))
+            shutil.move(str(item), str(target))
             moved = True
         except (OSError, shutil.Error):
             pass
     try:
-        old.rmdir()
+        src.rmdir()
     except OSError:
         pass
+    return moved
+
+
+def _migrate_layout(d):
+    """Move legacy session folders into the new working-directory layout."""
+    working = _ensure_layout(d)
+    moved = False
+    for name in _WORKING_SUBDIRS:
+        if _merge_into(d / name, working / name):
+            moved = True
+    for old_name, new_name in _LEGACY_ARTIFACTS.items():
+        if _merge_into(d / old_name, working / new_name):
+            moved = True
     return moved
 
 
 def _migrate_legacy():
     """Best-effort move of the old flat layout into a 'default' session."""
     home = paths.global_home()
-    has_legacy = any((home / n).is_dir() for n in _LEGACY_DIRS) \
-        or any((home / n).is_dir() for n in _LEGACY_RENAMED_DIRS) \
+    has_legacy = any((home / n).is_dir() for n in _LEGACY_ROOT_DIRS) \
+        or any((home / n).is_dir() for n in _LEGACY_ARTIFACTS) \
         or (home / "session.json").is_file()
     if not has_legacy:
         return None
@@ -234,8 +300,7 @@ def _migrate_legacy():
     sid = "default"
     d = session_dir(sid)
     d.mkdir(parents=True, exist_ok=True)
-    for sub in _SESSION_SUBDIRS:
-        (d / sub).mkdir(exist_ok=True)
+    working = _ensure_layout(d)
 
     # The model catalog cache is global, not per-session.
     catalog = home / "databases" / "models_catalog.json"
@@ -246,29 +311,18 @@ def _migrate_legacy():
             pass
 
     moved = False
-    for name in _LEGACY_DIRS:
-        src = home / name
-        if not src.is_dir():
+    for name in _INTERNAL_DIRS:
+        if _merge_into(home / name, d / name):
+            moved = True
+    for name in _WORKING_SUBDIRS:
+        if name in ("lst", "rules"):
+            # Handled below: seeded stock copies must not be migrated.
             continue
-        dst = d / name
-        for item in list(src.iterdir()):
-            try:
-                shutil.move(str(item), str(dst / item.name))
-                moved = True
-            except (OSError, shutil.Error):
-                pass
-
-    for old_name, new_name in _LEGACY_RENAMED_DIRS.items():
-        src = home / old_name
-        if not src.is_dir():
-            continue
-        dst = d / new_name
-        for item in list(src.iterdir()):
-            try:
-                shutil.move(str(item), str(dst / item.name))
-                moved = True
-            except (OSError, shutil.Error):
-                pass
+        if _merge_into(home / name, working / name):
+            moved = True
+    for old_name, new_name in _LEGACY_ARTIFACTS.items():
+        if _merge_into(home / old_name, working / new_name):
+            moved = True
 
     sf = home / "session.json"
     if sf.is_file():
@@ -294,7 +348,7 @@ def _migrate_legacy():
             if not f.is_file() or f.name in stock_names:
                 continue
             try:
-                shutil.move(str(f), str(d / sub / f.name))
+                shutil.move(str(f), str(working / sub / f.name))
                 moved = True
             except (OSError, shutil.Error):
                 pass
@@ -311,21 +365,21 @@ def _migrate_legacy():
     return sid
 
 
-def _migrate_all_navigations():
-    """Apply the ``evidence/`` → ``navigations/`` rename to every session."""
+def _migrate_all_layouts():
+    """Apply the working-directory layout to every existing session."""
     try:
         entries = list(sessions_root().iterdir())
     except OSError:
         return
     for d in entries:
         if d.is_dir():
-            _migrate_navigations_dir(d)
+            _migrate_layout(d)
 
 
 def bootstrap():
     """Ensure sessions exist, apply the active one, and return its id."""
     sid = _bootstrap()
-    _migrate_all_navigations()
+    _migrate_all_layouts()
     return sid
 
 

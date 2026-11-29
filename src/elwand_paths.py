@@ -105,29 +105,50 @@ def chown_to_real_user(path):
 
 # --- session-scoped operational data ---------------------------------------
 
+# The agent's working directory: everything the model reads or writes lives
+# under it, organised in purpose-specific subfolders.
+WORKING_DIR_NAME = "workingdirectory"
+
+
+def workingdirectory() -> Path:
+    p = active_session_dir() / WORKING_DIR_NAME
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _working_path(sub) -> Path:
+    p = workingdirectory() / sub
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+# Elwand-internal state (outside the working directory, never written by the
+# agent; created on demand and reachable only through the tools).
 def databases_dir() -> Path:
     return _session_path("databases")
 
 def credentials_dir() -> Path:
     return _session_path("credentials")
 
-def navigations_dir() -> Path:
-    return _session_path("navigations")
-
 def handshakes_dir() -> Path:
     return _session_path("handshakes")
 
-def pocs_dir() -> Path:
-    return _session_path("pocs")
-
-def reports_dir() -> Path:
-    return _session_path("reports")
-
-def cache_dir() -> Path:
-    return _session_path("cache")
-
 def runtime_logs_dir() -> Path:
     return _session_path("logs")
+
+
+# Agent artifacts (inside the working directory).
+def navigations_dir() -> Path:
+    return _working_path("navigations")
+
+def pocs_dir() -> Path:
+    return _working_path("pocs")
+
+def reports_dir() -> Path:
+    return _working_path("reports")
+
+def cache_dir() -> Path:
+    return _working_path("cache")
 
 def session_file() -> Path:
     p = active_session_dir()
@@ -174,11 +195,11 @@ def global_rules_dir() -> Path:
 
 def lst_dir() -> Path:
     """Writable per-session dictionary directory (user/DICMA output)."""
-    return _session_path("lst")
+    return _working_path("lst")
 
 def rules_dir() -> Path:
     """Writable per-session rules directory (user/DICMA output)."""
-    return _session_path("rules")
+    return _working_path("rules")
 
 
 def _resolve_in(name, session_dir, shared_dirs, stock_dir):

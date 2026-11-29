@@ -5358,6 +5358,11 @@ class App(tk.Tk):
             parts.append(f"Domains: {', '.join(domains)}.")
         if not machines and not domains:
             parts.append("No machines or domains.")
+        try:
+            from src.elwand_paths import workingdirectory
+            parts.append(f"Working directory: {workingdirectory()}.")
+        except Exception:
+            pass
         parts.append(
             "Use check_status for details, "
             "check_inventory for inventory.")

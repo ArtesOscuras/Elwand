@@ -3699,10 +3699,18 @@ def _poc_exec(args, ctx=None):
     if not os.path.isfile(path):
         return f"POC '{filename}' not found."
     import subprocess
+    from src.elwand_paths import workingdirectory
+    workdir = str(workingdirectory())
+    env = dict(os.environ)
+    # Keep temporary files inside the session instead of /tmp.
+    env["TMPDIR"] = workdir
+    env["TEMP"] = workdir
+    env["TMP"] = workdir
     try:
         proc = subprocess.run(
             ["python3", path],
             capture_output=True, text=True, timeout=30,
+            cwd=workdir, env=env,
         )
     except subprocess.TimeoutExpired:
         return f"POC '{filename}' timed out after 30 seconds."
