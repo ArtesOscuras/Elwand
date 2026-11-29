@@ -593,6 +593,78 @@ class Console(tk.Frame):
     def role_mark(self, text, color):
         self._write_segments([("\u25a3 ", color), (text, "__md__")])
 
+    @staticmethod
+    def _cut_to_width(text, max_px, font, ellipsis="\u2026"):
+        """Longest prefix of ``text`` (+ ellipsis) that fits in ``max_px``."""
+        if not text or font.measure(text) <= max_px:
+            return text
+        lo, hi = 0, len(text)
+        best = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = text[:mid].rstrip()
+            if cand:
+                cand += ellipsis
+            if font.measure(cand) <= max_px:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    def _fit_tool_line(self, name, arg_summary, disp, tokens):
+        """Build the tool line, shortening args/display until it fits.
+
+        The tool line must never wrap to a second line; the full args and
+        output stay in ``details`` and are shown when the name is clicked.
+        """
+        def make(a, d):
+            head = f"[*]   [tool] {name} "
+            suffix = f" (~{tokens} tokens)"
+            if d:
+                return f"{head}{a} \u2192 {d}{suffix}"
+            if a:
+                return f"{head}{a}{suffix}"
+            return f"{head.rstrip()}{suffix}"
+
+        plain = make(arg_summary, disp)
+        try:
+            import tkinter.font as tkfont
+            avail = self.output_area.winfo_width() - 6
+            if avail < 80:
+                return plain
+            font = tkfont.Font(font=(fonts.family(), self._font_size))
+        except Exception:
+            return plain
+        if font.measure(plain) <= avail:
+            return plain
+        body = avail - font.measure(f"[*]   [tool] {name}  \u2192  (~{tokens} tokens)")
+        body = max(body, 20)
+        # Keep the display when possible and give the args the rest; only when
+        # the display alone eats the budget split it roughly in half.
+        args_budget = body - font.measure(disp) - 10
+        if args_budget >= body * 0.35:
+            return make(self._cut_to_width(arg_summary, args_budget, font), disp)
+        args = self._cut_to_width(arg_summary, int(body * 0.45), font)
+        left = body - font.measure(args)
+        return make(args, self._cut_to_width(disp, max(left, 0), font))
+
+    def _tool_line_text(self, details):
+        try:
+            arg_summary = json.dumps(details.get("args", {}),
+                                     ensure_ascii=False, default=str)
+        except Exception:
+            arg_summary = str(details.get("args", ""))
+        arg_summary = " ".join(arg_summary.split())[:60]
+        disp = " ".join(str(details.get("display") or "").split())
+        if len(disp) > 117:
+            disp = disp[:117] + "..."
+        tokens = details.get("tokens")
+        if tokens is None:
+            tokens = len(details.get("result") or "") // 4
+        return self._fit_tool_line(details.get("name", ""), arg_summary,
+                                   disp, tokens)
+
     def tool(self, name, args, result, display=None, tokens=None):
         """Log one model tool call as a single clickable line."""
         if not self.winfo_exists():
@@ -634,6 +706,10 @@ class Console(tk.Frame):
         self._insert_tool_line(line, details, record=True)
 
     def _insert_tool_line(self, line, details, record):
+        if details.get("name"):
+            # Rebuild from the stored details so the line fits the window even
+            # when restoring a session recorded at a different width/zoom.
+            line = self._tool_line_text(details) + "\n"
         self.output_area.config(state=tk.NORMAL)
         is_at_bottom = self.output_area.yview()[1] >= 1.0
         color_tag = f"color_{id(INFO_COLOR)}"
