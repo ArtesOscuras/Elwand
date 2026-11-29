@@ -362,6 +362,9 @@ class Console(tk.Frame):
         if self._live_active:
             self.clear_live_status()
         self.output_area.config(state=tk.NORMAL)
+        # Any non-markdown output closes a table that is still buffered, so
+        # flush it here; otherwise it would jump below this message.
+        self.flush_markdown()
         is_at_bottom = self.output_area.yview()[1] >= 1.0
         tag = None
         if color:
@@ -447,7 +450,7 @@ class Console(tk.Frame):
         self._write_segments([(text, "__md__")])
 
     def _insert_markdown(self, text):
-        self._md_renderer.insert_line(text)
+        return self._md_renderer.insert_line(text)
 
     def reset_markdown_state(self):
         self._md_renderer.reset()
@@ -467,19 +470,26 @@ class Console(tk.Frame):
             return
         self.output_area.config(state=tk.NORMAL)
         is_at_bottom = self.output_area.yview()[1] >= 1.0
+        table_buffered = False
         for text, color in segments:
             if color == "__md__":
                 if self._markdown_enabled():
-                    self._insert_markdown(text)
+                    # A table row is buffered until the table ends; it must
+                    # not get its own newline (the table adds the line breaks).
+                    table_buffered = self._insert_markdown(text) is True
                 else:
                     self.output_area.insert(tk.END, text, "md_plain")
+                    table_buffered = False
             elif color:
                 tag = f"color_{id(color)}"
                 self.output_area.tag_configure(tag, foreground=color)
                 self.output_area.insert(tk.END, text, tag)
+                table_buffered = False
             else:
                 self.output_area.insert(tk.END, text)
-        self.output_area.insert(tk.END, "\n")
+                table_buffered = False
+        if not table_buffered:
+            self.output_area.insert(tk.END, "\n")
         self._segments.extend(segments)
         self._segments.append(("\n", None))
         if is_at_bottom:
@@ -503,14 +513,30 @@ class Console(tk.Frame):
         self._tool_entries = {}
         self.reset_markdown_state()
         restored = []
+        table_buffered = False
         for text, color in segments:
+            # _insert_tool_line leaves the widget disabled and Tk silently
+            # drops inserts into a disabled Text, so every segment has to
+            # re-enable it (live writes do the same in write/_write_segments).
+            self.output_area.config(state=tk.NORMAL)
+            is_md = color == "__md__"
+            if table_buffered and not is_md and text != "\n":
+                # A tool/colored/plain segment closes the table: flush it
+                # first so it keeps its place in the output.
+                self.flush_markdown()
+                table_buffered = False
             if isinstance(color, dict) and "__tool__" in color:
                 self._insert_tool_line(text, color["__tool__"], record=False)
-            elif color == "__md__":
+            elif is_md:
                 if self._markdown_enabled():
-                    self._insert_markdown(text)
+                    table_buffered = self._insert_markdown(text) is True
                 else:
                     self.output_area.insert(tk.END, text, "md_plain")
+                    table_buffered = False
+            elif color is None and text == "\n" and table_buffered:
+                # The line break belongs to the buffered table; inserting it
+                # here would shift the table one line down.
+                pass
             elif color:
                 legacy = self._normalize_legacy_tool_line(text)
                 if legacy is not None:
@@ -521,6 +547,9 @@ class Console(tk.Frame):
             else:
                 self.output_area.insert(tk.END, text)
             restored.append((text, color))
+        # A trailing tool line leaves the widget disabled; flush_markdown()
+        # inserts buffered table rows, which would be dropped silently.
+        self.output_area.config(state=tk.NORMAL)
         self.flush_markdown()
         self._segments = restored
         self.output_area.see(tk.END)
@@ -533,6 +562,15 @@ class Console(tk.Frame):
         """Log one model tool call as a single clickable line."""
         if not self.winfo_exists():
             return
+        # A table still buffered from the previous output belongs above this
+        # line; flush it now instead of letting it jump after the tool call.
+        # The widget is normally disabled here, so re-enable it first or the
+        # flush would be dropped silently.
+        try:
+            self.output_area.config(state=tk.NORMAL)
+            self.flush_markdown()
+        except tk.TclError:
+            pass
         try:
             arg_summary = json.dumps(args, ensure_ascii=False)
         except Exception:
