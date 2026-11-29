@@ -136,7 +136,7 @@ class DomainDetailView(BaseView):
         if subdomains:
             self.text.insert(tk.END, f"\nSubdomains ({len(subdomains)}):\n", "info")
             sub_w = max(len(s[0]) for s in subdomains) + 2
-            for sub, ts, method in subdomains:
+            for sub, ts, method, sub_ip, _last in subdomains:
                 tag = f"sub_{sub}"
                 self.text.tag_configure(tag, underline=False)
                 self.text.insert(tk.END, f"  {sub:<{sub_w}}", ("bright", tag))
@@ -146,6 +146,8 @@ class DomainDetailView(BaseView):
                 self.text.tag_bind(tag, "<Leave>", lambda e, t=tag: self.text.tag_configure(t, underline=False))
                 if method:
                     self.text.insert(tk.END, f" ({method})", "muted")
+                if sub_ip:
+                    self.text.insert(tk.END, f"  {sub_ip}", "info")
                 t = ts.replace("T", " ") if "T" in ts else ts
                 self.text.insert(tk.END, f"  {t}\n", "muted")
         else:

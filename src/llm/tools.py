@@ -18,7 +18,10 @@ TOOLS = [
                 "the working directory' is enabled in Settings > Safety. Commands that "
                 "are irreversibly destructive are blocked. Timeout in milliseconds "
                 "(default 120000, maximum 600000). Output over 50 KB is saved in full "
-                "to cache/ and the result gives you the cache filename to read or grep."
+                "to cache/ and the result gives you the cache filename to read or grep. "
+                "HTTP(S) requests made by curl, wget or Python (requests, urllib, httpx, "
+                "aiohttp, curl_cffi) and literal URLs in the command/output are recorded "
+                "automatically in the inventory (host always; path when visible)."
             ),
             "parameters": {
                 "type": "object",
@@ -625,7 +628,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "webfetch",
-            "description": "Fetch a URL as markdown or raw. Default GET; use POST only with body+content_type. Markdown strips navigation/footers. Raw returns status, headers, and first 60 lines (full body in cache). Paginate with offset/limit.",
+            "description": "Fetch a URL as markdown or raw. Default GET; use POST only with body+content_type. Markdown strips navigation/footers. Raw returns status, headers, and first 60 lines (full body in cache). Paginate with offset/limit. The host is registered in the inventory (and linked as a subdomain of its registered parent), and an existing path is stored under that host (with port/scheme).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1132,6 +1135,11 @@ def _bash(args, ctx=None):
     env = os.environ.copy()
     tmp = str(workingdirectory())
     env["TMPDIR"] = env["TEMP"] = env["TMP"] = tmp
+    try:
+        from src.llm import bash_capture
+        bash_capture.prepare_env(env)
+    except Exception:
+        pass
 
     cache_name = f"tool_{time.time_ns()}_bash.txt"
     cache_path = os.path.join(str(cache_dir()), cache_name)
@@ -1190,6 +1198,11 @@ def _bash(args, ctx=None):
     except subprocess.TimeoutExpired:
         pass
     reader.join(timeout=5)
+    try:
+        from src.llm import bash_capture
+        bash_capture.finish(command, cache_path)
+    except Exception:
+        pass
 
     total = state["total"]
     lines = state["lines"] + (1 if total and state["last"] != b"\n" else 0)
@@ -1613,7 +1626,14 @@ def _add_subdomain(args, ctx=None):
     if not domain or not subdomain:
         return "Missing domain or subdomain."
     domain_db.save_subdomain(domain, subdomain, "agent")
-    return f"Subdomain '{subdomain}' added to domain '{domain}'."
+    try:
+        from src.machines import surface
+        target = surface.ensure_host(subdomain, source="agent", allow_new_root=True)
+        ip = (target or {}).get("ip")
+    except Exception:
+        ip = None
+    suffix = f" ({ip})" if ip else ""
+    return f"Subdomain '{subdomain}' added to domain '{domain}'{suffix}."
 
 
 @register("check_machine")
@@ -1760,12 +1780,16 @@ def _check_domain(args, ctx=None):
             lines.append(f"  Last seen: {info['last_seen']}")
 
     try:
-        subs = domain_db.load_subdomains(domain)
+        from src.machines import surface
+        subs = surface.subdomain_rows(domain)
         if subs:
             lines.append(f"  Subdomains ({len(subs)}):")
-            for sub, ts, method in subs[:30]:
-                meta = f" ({method})" if method else ""
-                lines.append(f"    {sub}{meta}")
+            for row in subs[:30]:
+                meta = f" ({row['method']})" if row["method"] else ""
+                ip_txt = f" → {row['ip']}" if row["ip"] else ""
+                count = row["endpoints"]
+                cnt_txt = f" · {count} endpoints" if count is not None else ""
+                lines.append(f"    {row['host']}{meta}{ip_txt}{cnt_txt}")
             if len(subs) > 30:
                 lines.append(f"    ... and {len(subs) - 30} more")
     except Exception:
@@ -2312,8 +2336,9 @@ def _check_fuzz_results(args, ctx=None):
 
     if sub_rows:
         lines.append(f"\nSubdomains for {domain} ({len(sub_rows)} total):")
-        for name, _, method in sub_rows[start:end]:
-            lines.append(f"  {name} [{method}]")
+        for name, _first, method, sub_ip, _last in sub_rows[start:end]:
+            ip_txt = f" → {sub_ip}" if sub_ip else ""
+            lines.append(f"  {name} [{method}]{ip_txt}")
         if end < len(sub_rows):
             lines.append(
                 f"  ... {len(sub_rows) - end} more — use offset={end + 1}")
@@ -2665,22 +2690,47 @@ def _should_save_directory(url, status, headers=None, method="GET",
         return False
 
 
-def _save_webfetch_directory(url):
-    """Persist a fetched URL path in the machine/domain directory table."""
+def _touch_webfetch_host(url, source="webfetch"):
+    """Register the host (and its subdomain link) even if the path 404s."""
     try:
         from urllib.parse import urlparse
-        parsed = urlparse(url)
-        host = parsed.hostname
-        path = parsed.path or "/"
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        from src.machines import store, machine_db, domain_db
-        machine = store.get(host) if _is_ip_host(host) else None
-        if machine:
-            machine_db.save_directory(machine.id, path, port, parsed.scheme)
-        elif domain_db.exists(host):
-            domain_db.save_directory(host, path, port, parsed.scheme)
+        from src.machines import surface
+        raw = url if "://" in url else "http://" + url
+        parsed = urlparse(raw)
+        scheme = parsed.scheme if parsed.scheme in ("http", "https") else None
+        surface.ensure_host(parsed.hostname, source=source, scheme=scheme,
+                            allow_new_root=True)
     except Exception:
         pass
+
+
+def _save_webfetch_directory(url, status=None, method="GET", source="webfetch"):
+    """Persist a fetched URL path via the shared surface capture."""
+    try:
+        from src.machines import surface
+        return surface.record_url(url, status=status, method=method,
+                                  source=source, verified=True)
+    except Exception:
+        return None
+
+
+def _record_webfetch_result(url, final_url, status, method,
+                            headers=None, session=None, challenged=False,
+                            source="webfetch"):
+    """Touch both hosts and store the paths when they exist."""
+    final_url = final_url or url
+    _touch_webfetch_host(final_url, source)
+    try:
+        from urllib.parse import urlparse
+        if urlparse(final_url).hostname != urlparse(
+                url if "://" in url else "http://" + url).hostname:
+            _touch_webfetch_host(url, source)
+    except Exception:
+        pass
+    if challenged or _should_save_directory(
+            final_url, status, headers=headers, method=method,
+            session=session):
+        _save_webfetch_directory(final_url, status, method, source)
 
 
 @register("webfetch")
@@ -2702,7 +2752,7 @@ def _webfetch(args, ctx=None):
     if fmt == "raw":
         try:
             (status, resp_headers, resp_body, ct, session,
-             challenged) = fetch_raw(
+             challenged, final_url) = fetch_raw(
                 url, method=method, body=body, content_type=content_type,
                 headers=headers, antibot=antibot, with_meta=True)
         except Exception as e:
@@ -2730,14 +2780,13 @@ def _webfetch(args, ctx=None):
         lines.append(f"\n... output truncated ({len(body_lines)} lines, {byte_len} bytes). "
                      f"To read the rest: read(path=\"cache/{filename}\", offset=N)")
         result = "\n".join(lines)
-        if challenged or _should_save_directory(
-                url, status, headers=headers, method=method,
-                session=session):
-            _save_webfetch_directory(url)
+        _record_webfetch_result(url, final_url, status, method,
+                                headers=headers, session=session,
+                                challenged=challenged)
         return result
 
     (status, result, _resp_headers, session,
-     challenged) = fetch_url(
+     challenged, final_url) = fetch_url(
         url,
         format=fmt,
         offset=int(args.get("offset", 1)),
@@ -2749,9 +2798,9 @@ def _webfetch(args, ctx=None):
         antibot=antibot,
         with_meta=True,
     )
-    if challenged or _should_save_directory(
-            url, status, headers=headers, method=method, session=session):
-        _save_webfetch_directory(url)
+    _record_webfetch_result(url, final_url, status, method,
+                            headers=headers, session=session,
+                            challenged=challenged)
     return result
 
 

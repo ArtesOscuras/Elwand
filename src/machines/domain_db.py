@@ -28,11 +28,14 @@ def _migrate_domain_info(conn):
         cols = [r[1] for r in conn.execute("PRAGMA table_info(domain_info)").fetchall()]
         if cols and "protocol" not in cols:
             conn.execute("ALTER TABLE domain_info ADD COLUMN protocol TEXT")
+        if cols and "parent" not in cols:
+            conn.execute("ALTER TABLE domain_info ADD COLUMN parent TEXT")
     except sqlite3.OperationalError:
         pass
 
 
-def init_or_update(domain, machine_id, machine_ip, source="", protocol=None):
+def init_or_update(domain, machine_id, machine_ip, source="", protocol=None,
+                   parent=None):
     _init_db_dir()
     path = _get_path(domain)
     now = datetime.now().isoformat()
@@ -44,7 +47,8 @@ def init_or_update(domain, machine_id, machine_ip, source="", protocol=None):
                     domain TEXT,
                     first_seen TEXT,
                     last_seen TEXT,
-                    protocol TEXT
+                    protocol TEXT,
+                    parent TEXT
                 )
             """)
             _migrate_domain_info(conn)
@@ -58,14 +62,16 @@ def init_or_update(domain, machine_id, machine_ip, source="", protocol=None):
             """)
             if not exists:
                 conn.execute(
-                    "INSERT INTO domain_info VALUES (?, ?, ?, ?)",
-                    (domain, now, now, protocol),
+                    "INSERT INTO domain_info (domain, first_seen, last_seen, "
+                    "protocol, parent) VALUES (?, ?, ?, ?, ?)",
+                    (domain, now, now, protocol, parent),
                 )
             else:
                 conn.execute(
                     "UPDATE domain_info SET last_seen = ?, "
-                    "protocol = COALESCE(?, protocol) WHERE domain = ?",
-                    (now, protocol, domain),
+                    "protocol = COALESCE(?, protocol), "
+                    "parent = COALESCE(parent, ?) WHERE domain = ?",
+                    (now, protocol, parent, domain),
                 )
             existing_machine = conn.execute(
                 "SELECT 1 FROM domain_machines WHERE machine_id = ?", (machine_id,)
@@ -91,19 +97,41 @@ def load_domain_info(domain):
                     domain TEXT,
                     first_seen TEXT,
                     last_seen TEXT,
-                    protocol TEXT
+                    protocol TEXT,
+                    parent TEXT
                 )
             """)
             _migrate_domain_info(conn)
             row = conn.execute(
-                "SELECT domain, first_seen, last_seen, protocol FROM domain_info"
+                "SELECT domain, first_seen, last_seen, protocol, parent "
+                "FROM domain_info"
             ).fetchone()
             if row:
                 return {"domain": row[0], "first_seen": row[1],
-                        "last_seen": row[2], "protocol": row[3]}
+                        "last_seen": row[2], "protocol": row[3],
+                        "parent": row[4]}
     except (sqlite3.DatabaseError, sqlite3.OperationalError):
         pass
     return None
+
+
+def update_meta(domain, protocol=None, parent=None):
+    """Refresh last_seen and optionally protocol/parent (no machine row)."""
+    _init_db_dir()
+    path = _get_path(domain)
+    if not os.path.isfile(path):
+        return
+    now = datetime.now().isoformat()
+    try:
+        with sqlite3.connect(path) as conn:
+            _migrate_domain_info(conn)
+            conn.execute(
+                "UPDATE domain_info SET last_seen = ?, "
+                "protocol = COALESCE(?, protocol), "
+                "parent = COALESCE(parent, ?) WHERE domain = ?",
+                (now, protocol, parent, domain))
+    except (PermissionError, OSError, sqlite3.OperationalError):
+        pass
 
 
 def load_domain_machines(domain):
@@ -121,7 +149,18 @@ def load_domain_machines(domain):
         return []
 
 
-def save_subdomain(domain, subdomain, method=""):
+def _migrate_subdomains(conn):
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(subdomains)").fetchall()]
+        if cols and "ip" not in cols:
+            conn.execute("ALTER TABLE subdomains ADD COLUMN ip TEXT")
+        if cols and "last_seen" not in cols:
+            conn.execute("ALTER TABLE subdomains ADD COLUMN last_seen TEXT")
+    except sqlite3.OperationalError:
+        pass
+
+
+def save_subdomain(domain, subdomain, method="", ip=None):
     _init_db_dir()
     path = _get_path(domain)
     now = datetime.now().isoformat()
@@ -131,16 +170,27 @@ def save_subdomain(domain, subdomain, method=""):
                 CREATE TABLE IF NOT EXISTS subdomains (
                     subdomain TEXT,
                     discovered_at TEXT,
-                    method TEXT
+                    method TEXT,
+                    ip TEXT,
+                    last_seen TEXT
                 )
             """)
+            _migrate_subdomains(conn)
             existing = conn.execute(
                 "SELECT 1 FROM subdomains WHERE subdomain = ?", (subdomain,)
             ).fetchone()
             if not existing:
                 conn.execute(
-                    "INSERT INTO subdomains VALUES (?, ?, ?)",
-                    (subdomain, now, method),
+                    "INSERT INTO subdomains (subdomain, discovered_at, method, "
+                    "ip, last_seen) VALUES (?, ?, ?, ?, ?)",
+                    (subdomain, now, method, ip, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE subdomains SET last_seen = ?, "
+                    "method = COALESCE(NULLIF(?, ''), method), "
+                    "ip = COALESCE(?, ip) WHERE subdomain = ?",
+                    (now, method, ip, subdomain),
                 )
     except (PermissionError, OSError, sqlite3.OperationalError):
         pass
@@ -365,13 +415,17 @@ def load_subdomains(domain):
                 CREATE TABLE IF NOT EXISTS subdomains (
                     subdomain TEXT,
                     discovered_at TEXT,
-                    method TEXT
+                    method TEXT,
+                    ip TEXT,
+                    last_seen TEXT
                 )
             """)
+            _migrate_subdomains(conn)
             rows = conn.execute(
-                "SELECT subdomain, discovered_at, method FROM subdomains ORDER BY discovered_at"
+                "SELECT subdomain, discovered_at, method, ip, last_seen "
+                "FROM subdomains ORDER BY discovered_at"
             ).fetchall()
-            return [(r[0], r[1], r[2]) for r in rows]
+            return [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
     except (sqlite3.DatabaseError, sqlite3.OperationalError):
         return []
 

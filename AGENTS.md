@@ -488,6 +488,66 @@ Each domain records the **protocol** it serves over (`http`/`https`). Scheme hel
 
 **Where it shows:** `DomainDetailView` (a `Protocol:` row), `MachineDetailView` (each domain as `name (https, source)`), and the agent `check_domain` output.
 
+### Surface capture (`src/machines/surface.py`, `src/llm/bash_capture.py`)
+
+Every flow that touches the network funnels its observations through
+`src/machines/surface.py` so the attack surface stays coherent:
+
+* **`ensure_host(host, source, scheme)`** — resolves the host (cached A lookup),
+  links it to a machine when possible and registers it as a domain record.
+  If the host is a subdomain of a **registered** domain (`known_parent`, the
+  longest dot-suffix in `domain_db.list_all()`), it is also added to that
+  domain's `subdomains` table (`save_subdomain(parent, host, source, ip)`) and
+  `domain_info.parent` is stored on the new record. New **root** domains are
+  only created for explicit sources (`webfetch`, `agent`, `manual`); bash
+  capture never invents roots. IP hosts only map to an existing machine (no
+  machine is created from a fetched IP).
+* **`record_url(url, status, method, source, verified)`** — always touches the
+  host (so a 404 still discovers the subdomain) and stores the path under the
+  **exact host record** (or the machine for IP URLs) when the caller decided it
+  exists. `verified` records whether the canary check ran (webfetch) or the path
+  was only observed (bash).
+* **`subdomain_rows(domain)`** — subdomains with `ip`, `last_seen`, `method`
+  and their endpoint count (used by `check_domain`).
+* Schema (idempotent migrations): `domain_info.parent`, and `subdomains.ip` /
+  `subdomains.last_seen` (`save_subdomain` upserts: keeps `discovered_at`,
+  refreshes `last_seen`/IP). `load_subdomains` returns
+  `(subdomain, discovered_at, method, ip, last_seen)`.
+
+**`webfetch`** (`src/llm/tools.py::_webfetch`) uses `surface.record_url`: it
+touches the **final URL host** (after redirects, returned by
+`fetch_raw`/`fetch_url` in `with_meta`) and the requested host when they differ,
+and stores the final path only when `_should_save_directory` (canary) or the
+anti-bot challenge says it exists. Example: with `artesoscuras.org` registered,
+fetching `https://mapa.artesoscuras.org/admin` creates `mapa.artesoscuras.org`
+(with DNS/IP and machine link), lists it under the parent and stores `/admin`
+on it.
+
+**`bash`** (`src/llm/bash_capture.py`) captures HTTP traffic **without a proxy**
+(so `--resolve`, `--connect-to`, localhost, `pip`, `git` and corporate proxies
+behave exactly as before):
+
+1. **PATH shims** for `curl`/`wget` in `<session>/logs/bash_shims/` (internal,
+   the agent cannot write there) that run `capture_cli.py` with the venv
+   Python: `curl` gets `-D <tmp>` (headers to a file, stdout untouched) to read
+   the status, and every URL in argv is logged; `wget` logs URLs/method only.
+   Shims never alter argv and always execute the real binary.
+2. **Python interposer**: `logs/bash_shims/py/sitecustomize.py` on `PYTHONPATH`
+   installs an import hook that wraps `requests`, `urllib.request`,
+   `http.client`, `httpx`, `aiohttp` and `curl_cffi.requests` (including
+   `curl_cffi` module-level helpers, which go through `Session.request`) and
+   logs URL/method/status. It is fail-open and version-agnostic
+   (`-E`/`-I`/`-S` bypass it).
+3. **URL scan** of the command and of the output file (absolute `http(s)://`
+   URLs), the fallback for `node`, `nc`, absolute `curl`, etc.
+
+Both paths append JSONL entries to `<session>/logs/bash_http.jsonl`;
+`surface.import_bash_spool()` drains it after each `bash` command
+(`bash_capture.finish`) and filters out-of-scope hosts (only IPs with a known
+machine, exact registered domains or subdomains of a registered parent are
+stored). Settings > Safety → **Record HTTP traffic from bash**
+(`record_bash_http`, default ON) disables all three layers.
+
 ### Directories as a tree (`src/gui/views/dirtree.py`)
 
 `MachineDetailView` and `DomainDetailView` render the stored `directories` paths as an alphabetical ASCII tree (not a flat list). `dirtree.py` (pure Python; `insert_clickable_tree` lazily imports tkinter) provides:
@@ -1136,7 +1196,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 |---|---|
 | `check_status` | Get current Elwand state summary: all machine IPs with hostname, domain, device type, and port counts; all domain names; plus counts of users, credentials, passwords, hashes, navigations, shell sessions |
 | `check_machine` | Get all known info about a machine (IP, hostname, IPv6, MAC, model, device type, OS, domain, timestamps, ports, banners, web services, users) |
-| `check_domain` | Get all known info about a domain (subdomains, directories, web services, machines) |
+| `check_domain` | Get all known info about a domain (subdomains with IP/last seen/endpoint count, directories, web services, machines) |
 | `check_inventory` | Get full inventory: users, credentials, passwords, hashes, people, tickets, dictionaries, rules |
 | `check_hash` | List all hashes (truncated). With `hash_id`: return full hash value and details |
 | `check_shells` | List all shell sessions with ID, type, status, active flag, IP, ports, OS, timestamps |
@@ -1151,7 +1211,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `delete_user` | Delete a user by username |
 | `add_machine` | Add a machine (IP) to network inventory |
 | `add_domain` | Add a domain to inventory (`domain`, optional `protocol` http/https) |
-| `add_subdomain` | Add a subdomain to an existing domain (`domain`, `subdomain`) |
+| `add_subdomain` | Add a subdomain to an existing domain (`domain`, `subdomain`); also registers the host, resolves its IP and links it (`surface.ensure_host`) |
 | `add_credential` | Add credential (username + password or 32-char NT hash). Auto-detects NT hash vs plaintext; computes NTLM hash for plaintext passwords |
 | `add_hash` | Add hash entry to inventory (`hash_type`, `hash_value`, `hascat_mode` optional) |
 | `delete_hash` | Delete hash by ID |
@@ -1172,7 +1232,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `glob` | Files by glob pattern (`*`, `?`, `**`) under `path`; absolute results, `limit` max 100. |
 | `write` | Create or overwrite a file (`path`, `content`), creating parent directories. An existing file MUST be read with `read` first and unchanged. Preserves an existing UTF-8 BOM and writes atomically (temp + `os.replace`, keeping the mode). Returns `Created/Wrote file successfully: <path>`. Outside the working directory it is denied unless `agent_write_exec_outside` is enabled (Settings > Safety). |
 | `edit` | Exact replacement in one file (`path`, `oldString`, `newString`, `replaceAll`). The file must exist and MUST be read first and unchanged; `oldString` must be non-empty and unique unless `replaceAll` is true; identical strings are rejected. Converts the replacement to the file's line endings, preserves BOM, writes atomically. Returns `Edited file successfully: <path>`, the replacement count and a diff preview. Same outside-directory policy as `write`. |
-| `bash` | Execute one shell command (`command`, optional `workdir`, `timeout` in ms). cwd defaults to the working directory; relative `workdir` values resolve from it; an external workdir requires `agent_write_exec_outside` (Settings > Safety). Timeout 120000 ms default, 600000 max. The model sees up to 50 KB (32 KB head + 16 KB tail when truncated); larger output is saved in full to `cache/` and the note names the cache file so the model can `read` or `grep` it. Irreversibly destructive commands (`rm -rf /`, fork bomb, `mkfs`, `dd` to a disk) are blocked. Absolute external path arguments produce advisory warnings. |
+| `bash` | Execute one shell command (`command`, optional `workdir`, `timeout` in ms). cwd defaults to the working directory; relative `workdir` values resolve from it; an external workdir requires `agent_write_exec_outside` (Settings > Safety). Timeout 120000 ms default, 600000 max. The model sees up to 50 KB (32 KB head + 16 KB tail when truncated); larger output is saved in full to `cache/` and the note names the cache file so the model can `read` or `grep` it. Irreversibly destructive commands (`rm -rf /`, fork bomb, `mkfs`, `dd` to a disk) are blocked. Absolute external path arguments produce advisory warnings. HTTP(S) requests made with curl/wget or Python (`requests`, `urllib`, `httpx`, `aiohttp`, `curl_cffi`) and literal URLs in the command/output are captured into the surface (`record_bash_http`, default ON). |
 | `progress_append` | Append 1-2 short Done lines to `workingdirectory/reports/progress.md` (`text`); caps at two lines (~300 chars each), rejects empty/Goal/Next lines, creates the file with `# Progress` when missing, and never rewrites existing entries. Hidden from the console tool log; allowed in consultor. |
 
 Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` for write/edit):
@@ -1223,7 +1283,7 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 
 | Tool | Description |
 |---|---|
-| `webfetch` | Fetch a URL as markdown or raw (`url`, optional `format`, `method`, `body`, `content_type`, `headers`, `antibot`). Uses `curl_cffi` with Chrome impersonation to defeat TLS fingerprinting. Default GET; use POST only when submitting data with explicit content_type. Use headers for custom HTTP headers (Cookie, Authorization, etc.). Ignores self-signed TLS certificates. Markdown auto-strips navigation, footers, and cookie banners. Raw format returns HTTP status, all headers, and first 60 lines of untouched body (full body saved to cache). Auto-saves the URL path (with its port/scheme) to the `directories` table only when the host matches a known machine/domain **and** the HTTP status indicates the path exists (2xx/3xx, 401/403/405) — invented/404/5xx paths are not stored. With `antibot=true`, it detects anti-bot challenges (Akamai, Cloudflare) and solves them in a real browser via CDP, falling back to a full browser render when cookie replay is rejected (cookie bound to TLS fingerprint). |
+| `webfetch` | Fetch a URL as markdown or raw (`url`, optional `format`, `method`, `body`, `content_type`, `headers`, `antibot`). Uses `curl_cffi` with Chrome impersonation to defeat TLS fingerprinting. Default GET; use POST only when submitting data with explicit content_type. Use headers for custom HTTP headers (Cookie, Authorization, etc.). Ignores self-signed TLS certificates. Markdown auto-strips navigation, footers, and cookie banners. Raw format returns HTTP status, all headers, and first 60 lines of untouched body (full body saved to cache). Auto-saves the URL path (with its port/scheme) to the `directories` table only when the host matches a known machine/domain **and** the HTTP status indicates the path exists (2xx/3xx, 401/403/405) — invented/404/5xx paths are not stored. With `antibot=true`, it detects anti-bot challenges (Akamai, Cloudflare) and solves them in a real browser via CDP, falling back to a full browser render when cookie replay is rejected (cookie bound to TLS fingerprint). Registers the host (and its subdomain link) even when the path 404s, using `surface.record_url` and the final URL after redirects. |
 | `websearch` | Search the web via Exa MCP (primary) or DuckDuckGo Lite (fallback) and return results with title, URL, and snippet (`query`, optional `num_results`) |
 | `list_repo` | List files and directories in a public GitHub repository using the GitHub REST API (`owner`, `repo`, optional `path`). Returns file names, sizes, and raw download URLs. No authentication needed. |
 

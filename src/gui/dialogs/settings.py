@@ -235,6 +235,23 @@ class SettingsDialog(tk.Toplevel):
         self._outside_toggle.bind("<Button-1>", lambda e: self._toggle_outside_access())
         self._refresh_outside_toggle()
 
+        tk.Label(
+            content,
+            text="  Record HTTP traffic from bash (curl/wget/python)",
+            font=fonts.view_font(11), fg=FG, bg=BG_WIDGET,
+        ).grid(row=2, column=0, sticky="w", padx=15, pady=(6, 12))
+
+        self._bash_http_var = tk.BooleanVar(
+            value=_app_settings.get("record_bash_http", True))
+        self._bash_http_toggle = tk.Label(
+            content, text="", bg=BG_WIDGET,
+            font=fonts.view_font_bold(11),
+            cursor="", padx=8, pady=4,
+        )
+        self._bash_http_toggle.grid(row=2, column=1, sticky="e", padx=15, pady=(6, 12))
+        self._bash_http_toggle.bind("<Button-1>", lambda e: self._toggle_bash_http())
+        self._refresh_bash_http_toggle()
+
     def _refresh_shell_access_toggle(self):
         on = self._shell_access_var.get()
         self._shell_access_toggle.config(
@@ -262,6 +279,20 @@ class SettingsDialog(tk.Toplevel):
         _app_settings.set("agent_write_exec_outside", not current)
         _app_settings.save()
         self._refresh_outside_toggle()
+
+    def _refresh_bash_http_toggle(self):
+        on = self._bash_http_var.get()
+        self._bash_http_toggle.config(
+            text="  ON  " if on else " OFF ",
+            fg="#00cc66" if on else "#888888",
+        )
+
+    def _toggle_bash_http(self):
+        current = self._bash_http_var.get()
+        self._bash_http_var.set(not current)
+        _app_settings.set("record_bash_http", not current)
+        _app_settings.save()
+        self._refresh_bash_http_toggle()
 
     def _build_console_tab(self, parent):
         parent.columnconfigure(0, weight=1)

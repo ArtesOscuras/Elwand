@@ -168,9 +168,9 @@ def _curl_resolve_meta(url, timeout, method, body, content_type, headers,
     """Perform the request and return the session plus challenge metadata.
 
     Returns (status_code, resp_headers, text, content_type, note, session,
-    challenged). ``challenged`` is True when an anti-bot challenge was seen
-    (even if it was later solved); a caller can use it as evidence that the
-    path exists.
+    challenged, final_url). ``challenged`` is True when an anti-bot challenge
+    was seen (even if it was later solved); a caller can use it as evidence
+    that the path exists. ``final_url`` is the URL after redirects.
     """
     from urllib.parse import urlparse
     resp, session = _curl_request(url, timeout, method, body, content_type,
@@ -195,7 +195,7 @@ def _curl_resolve_meta(url, timeout, method, body, content_type, headers,
                 if rendered:
                     return (resp.status_code, dict(resp.headers), rendered,
                             "text/html", f"[rendered via browser: {challenge} challenge]",
-                            session, True)
+                            session, True, str(getattr(resp, "url", url) or url))
     else:
         # Detect challenges even without solving: a challenge is evidence the
         # server is engaging with the path (the caller may treat it as exists).
@@ -212,7 +212,8 @@ def _curl_resolve_meta(url, timeout, method, body, content_type, headers,
     if not any(content_type.startswith(t) for t in _TEXT_TYPES):
         return (status_code, resp_headers,
                 f"[non-text content skipped: {content_type}]", content_type,
-                note, session, challenged)
+                note, session, challenged,
+                str(getattr(resp, "url", url) or url))
     rbody = resp.content
     if len(rbody) > MAX_RESPONSE_SIZE:
         raise RuntimeError(f"Response too large (exceeds {MAX_RESPONSE_SIZE // (1024*1024)}MB limit)")
@@ -220,13 +221,15 @@ def _curl_resolve_meta(url, timeout, method, body, content_type, headers,
         text = rbody.decode("utf-8")
     except UnicodeDecodeError:
         text = rbody.decode("latin-1", errors="replace")
-    return status_code, resp_headers, text, content_type, note, session, challenged
+    return (status_code, resp_headers, text, content_type, note, session,
+            challenged, str(getattr(resp, "url", url) or url))
 
 
 def _curl_resolve(url, timeout, method, body, content_type, headers,
                   antibot=False, session=None):
     """Compatibility wrapper returning the original 5-tuple."""
-    status, h, text, ct, note, _session, _challenged = _curl_resolve_meta(
+    (status, h, text, ct, note, _session, _challenged,
+     _final_url) = _curl_resolve_meta(
         url, timeout, method, body, content_type, headers,
         antibot=antibot, session=session)
     return status, h, text, ct, note
@@ -234,33 +237,35 @@ def _curl_resolve(url, timeout, method, body, content_type, headers,
 
 def _fetch_raw(url, timeout=DEFAULT_TIMEOUT, method="GET", body=None, content_type=None, headers=None, antibot=False, session=None, with_meta=False):
     (status, resp_headers, text, ct, note, session,
-     challenged) = _curl_resolve_meta(
+     challenged, final_url) = _curl_resolve_meta(
         url, timeout, method, body, content_type, headers,
         antibot=antibot, session=session)
     if isinstance(text, str) and text.startswith("[non-text"):
         if with_meta:
-            return status, text, ct, resp_headers, session, challenged
+            return status, text, ct, resp_headers, session, challenged, final_url
         return status, text, ct, resp_headers
     if note:
         text = f"{note}\n\n{text}"
     if with_meta:
-        return status, text, ct, resp_headers, session, challenged
+        return status, text, ct, resp_headers, session, challenged, final_url
     return status, text, ct, resp_headers
 
 
 def fetch_raw(url, timeout=DEFAULT_TIMEOUT, method="GET", body=None, content_type=None, headers=None, antibot=False, session=None, with_meta=False):
     (status_code, resp_headers, text, ct, note, session,
-     challenged) = _curl_resolve_meta(
+     challenged, final_url) = _curl_resolve_meta(
         url, timeout, method, body, content_type, headers,
         antibot=antibot, session=session)
     if isinstance(text, str) and text.startswith("[non-text"):
         if with_meta:
-            return status_code, resp_headers, text, ct, session, challenged
+            return (status_code, resp_headers, text, ct, session, challenged,
+                    final_url)
         return status_code, resp_headers, text, ct
     if note:
         text = f"{note}\n\n{text}"
     if with_meta:
-        return status_code, resp_headers, text, ct, session, challenged
+        return (status_code, resp_headers, text, ct, session, challenged,
+                final_url)
     return status_code, resp_headers, text, ct
 
 
@@ -272,13 +277,13 @@ def fetch_url(url, format="markdown", timeout=DEFAULT_TIMEOUT, offset=1, limit=N
 
     try:
         (status_code, raw_content, raw_ct, resp_headers, session,
-         challenged) = _fetch_raw(
+         challenged, final_url) = _fetch_raw(
             url, timeout, method=method, body=body, content_type=content_type,
             headers=headers, antibot=antibot, session=session, with_meta=True)
     except Exception as e:
         err = f"Error fetching URL: {e}"
         if with_meta:
-            return (None, err, {}, session, False)
+            return (None, err, {}, session, False, url)
         return (None, err) if with_status else err
 
     cookies = _truncate_cookies(resp_headers.get("Set-Cookie", resp_headers.get("set-cookie", "")).strip())
@@ -305,11 +310,13 @@ def fetch_url(url, format="markdown", timeout=DEFAULT_TIMEOUT, offset=1, limit=N
         header = f"[{total} lines total, showing lines {offset}-{shown_end}]"
         out = header + "\n" + "".join(sliced)
         if with_meta:
-            return status_code, out, resp_headers, session, challenged
+            return (status_code, out, resp_headers, session, challenged,
+                    final_url)
         return (status_code, out) if with_status else out
 
     if with_meta:
-        return status_code, raw_content, resp_headers, session, challenged
+        return (status_code, raw_content, resp_headers, session, challenged,
+                final_url)
     return (status_code, raw_content) if with_status else raw_content
 
 

@@ -695,7 +695,11 @@ class Recorder:
                                          parsed.scheme)
                 if machine:
                     machine_db.save_domain(machine.id, host, "webrecorder", parsed.scheme)
-            domain_db.save_directory(host, path, port, parsed.scheme)
+            try:
+                from src.machines import surface
+                surface.record_url(url, source="webrecorder")
+            except Exception:
+                domain_db.save_directory(host, path, port, parsed.scheme)
 
     @staticmethod
     def _parse_cookies(text):
