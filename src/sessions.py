@@ -216,28 +216,8 @@ def _ensure_layout(d):
 
 
 def _progress_template(session_id, name, created, target=""):
-    return f"""# Progress — {name}
-
-- Session: `{name}` (`{session_id}`)
-- Target: {target or "(not set)"}
-- Created: {created}
-
-## Objective
-
-- 
-
-## Progress
-
-- [ ] 
-
-## Findings
-
-- 
-
-## Next steps
-
-- 
-"""
+    """The progress file is an append-only log maintained by progress_append."""
+    return "# Progress\n\n"
 
 
 def _seed_progress(d, session_id, name, created, target=""):

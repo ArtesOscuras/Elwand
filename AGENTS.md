@@ -403,7 +403,7 @@ All filesystem paths are defined in a single module. Never use `os.path.dirname(
 Elwand stores each engagement in an isolated **work session** directory. This keeps machines/domains/inventory/navigations/LLM conversation separate and makes save/restore/delete a directory operation.
 
 * Layout: `<global home>/sessions/<id>/` with the Elwand-internal state (`databases/`, `credentials/`, `handshakes/`, `logs/`, `session.json`, `meta.json`) and the agent's **working directory** `workingdirectory/` containing `reports/`, `lst/`, `rules/`, `navigations/`, `pocs/` and `cache/`. Internal dirs are created on demand; the working directory and its six subfolders are created with the session.
-* `create()` also seeds `workingdirectory/reports/progress.md` (`_seed_progress`, never overwrites) with the session name/id, target, creation date and the Objective / Progress / Findings / Next steps sections. Existing sessions are not backfilled; the system prompt asks the agent to keep the file updated.
+* `create()` also seeds `workingdirectory/reports/progress.md` (`_seed_progress`, never overwrites) with only the `# Progress` header. The agent maintains it with `progress_append` (1-2 short Done lines per turn); Elwand appends to every user prompt a one-line note telling the model to call it.
 * `_migrate_layout(d)` moves legacy session folders (`reports/`, `lst/`, `rules/`, `navigations/`, `pocs/`, `cache/` at the session root, plus `evidence/` → `workingdirectory/navigations/`) into the new layout; `bootstrap()` applies it to every session and `set_active()` to the one being switched to. It merges without overwriting and is idempotent.
 * `src/sessions.py` (stdlib only) provides `bootstrap()`, `create(name)`, `list_sessions()`, `read_meta()`, `rename()`, `delete()`, `set_active()`, `get_active_id()`, `session_dir()`. The active id is persisted in `<global home>/active_session`.
 * `bootstrap()` (called early in `App.__init__`, before `load_mdns_cache()`/`store.load()`) ensures a session exists, applies it via `elwand_paths.set_session_dir()`, and best-effort migrates the old flat layout into a `default` session (moving only user-created dictionaries/rules; seeded stock copies are left behind). Sessions created without a custom name are named `new1`, `new2`, … (`create(None)`); a fresh install starts as `new1`.
@@ -424,10 +424,13 @@ files at its root, and each artifact in its own subfolder (`reports/`, `lst/`,
 Elwand-internal: the agent must never write to them (it reaches that data through
 the tools).
 
-`reports/progress.md` is seeded by `sessions.create()` as a living document
-(objective, progress, findings, next steps). It is a normal report file, so it
-shows up in the Reports view and can be read/edited like any other report; the
-system prompt tells the agent to keep it updated.
+`reports/progress.md` is seeded by `sessions.create()` with a `# Progress` header
+only, and is an **append-only log**: `progress_append` (agent and consultor) adds
+1-2 short Done lines per turn, capped and validated in the handler. Elwand appends
+a one-line `[progress]` note to every user prompt (the note lives in the user
+message, so it does not affect the cached prompt prefix). The tool is hidden from
+the console tool log. It is a normal report file, so it appears in the Reports
+view and can be read like any other report.
 
 `src/permissions.py` (pure Python, thread-safe, no tkinter) holds the policy the
 agent tools use (`read`/`grep`/`glob` for resolution, `write`/`edit` through
@@ -1031,7 +1034,7 @@ The provider editor lives in `src/gui/dialogs/settings.py` as the module-level `
 
 ### Agent Tool-Calling (`src/llm/client.py` → `chat_with_tools()`)
 
-The agent mode gives the LLM the ability to call **54 tool schemas** that read, write, execute and modify application state and trigger network operations. There are no decorative placeholders. It is activated by cycling into agent mode with **Tab** (see "Console integration").
+The agent mode gives the LLM the ability to call **55 tool schemas** that read, write, execute and modify application state and trigger network operations. There are no decorative placeholders. It is activated by cycling into agent mode with **Tab** (see "Console integration").
 
 **Tool-calling loop** (fully streaming):
 
@@ -1063,7 +1066,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 
 `bash` is a real execution tool (see Files below) and is intentionally **not** in `CONSULTOR_TOOLS`.
 
-**54 functional tools** in eight categories:
+**55 functional tools** in eight categories:
 
 **Data tools** (23) — query and manipulate inventory, no `tool_context` needed:
 
@@ -1100,7 +1103,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `add_person` | Add a person to the people inventory (`first_name`, `last_name`, `company`, `domain`, `username`, `role`, `linkedin_url`, `source`, `interests`) |
 | `delete_person` | Delete a person by ID |
 
-**File tools** (6) — `read`/`grep`/`glob` are read-only (allowed in consultor), `write`/`edit` mutate and `bash` executes; no `tool_context` needed:
+**File tools** (7) — `read`/`grep`/`glob` are read-only (allowed in consultor), `write`/`edit` mutate, `bash` executes and `progress_append` appends to `progress.md`; no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
@@ -1110,6 +1113,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `write` | Create or overwrite a file (`path`, `content`), creating parent directories. An existing file MUST be read with `read` first and unchanged. Preserves an existing UTF-8 BOM and writes atomically (temp + `os.replace`, keeping the mode). Returns `Created/Wrote file successfully: <path>`. Outside the working directory it is denied unless `agent_write_exec_outside` is enabled (Settings > Safety). |
 | `edit` | Exact replacement in one file (`path`, `oldString`, `newString`, `replaceAll`). The file must exist and MUST be read first and unchanged; `oldString` must be non-empty and unique unless `replaceAll` is true; identical strings are rejected. Converts the replacement to the file's line endings, preserves BOM, writes atomically. Returns `Edited file successfully: <path>`, the replacement count and a diff preview. Same outside-directory policy as `write`. |
 | `bash` | Execute one shell command (`command`, optional `workdir`, `timeout` in ms). cwd defaults to the working directory; relative `workdir` values resolve from it; an external workdir requires `agent_write_exec_outside` (Settings > Safety). Timeout 120000 ms default, 600000 max. The model sees up to 50 KB (32 KB head + 16 KB tail when truncated); larger output is saved in full to `cache/` and the note names the cache file so the model can `read` or `grep` it. Irreversibly destructive commands (`rm -rf /`, fork bomb, `mkfs`, `dd` to a disk) are blocked. Absolute external path arguments produce advisory warnings. |
+| `progress_append` | Append 1-2 short Done lines to `workingdirectory/reports/progress.md` (`text`); caps at two lines (~300 chars each), rejects empty/Goal/Next lines, creates the file with `# Progress` when missing, and never rewrites existing entries. Hidden from the console tool log; allowed in consultor. |
 
 Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` for write/edit):
 
@@ -1235,7 +1239,7 @@ POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonst
 
 ### Reports System
 
-Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, written by `sessions.create()`). They can be created/edited manually through the GUI, or generated by the agent with `write`/`edit` (read them with `read`).
+Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, an append-only log written by `progress_append`). They can be created/edited manually through the GUI, or generated by the agent with `write`/`edit` (read them with `read`).
 
 **Directory and path resolution:**
 - `src/elwand_paths.py` — `reports_dir()` returns `Path` to `<session>/workingdirectory/reports/`, created lazily.

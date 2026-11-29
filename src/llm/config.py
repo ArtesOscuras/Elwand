@@ -29,9 +29,9 @@ _WORKSPACE_PROMPT = (
     "Workspace layout:\n"
     "- Your working directory is the session's workingdirectory folder. Every file "
     "you create goes there (at its root) unless it belongs in one of its subfolders.\n"
-    "- reports/ — reports, progress notes and findings documents. Keep "
-    "reports/progress.md updated with the objective, what you did, findings and "
-    "next steps; every session starts with that file.\n"
+    "- reports/ — reports, progress notes and findings documents. progress.md is "
+    "append-only and is maintained with progress_append (1-2 short Done lines per "
+    "turn).\n"
     "- lst/ — ad-hoc wordlists/dictionaries generated for this session.\n"
     "- rules/ — ad-hoc hashcat rules generated for this session.\n"
     "- navigations/ — recorded browser navigations and shell recordings.\n"
@@ -46,8 +46,8 @@ _WORKSPACE_PROMPT = (
 
 # Progress-file instruction patched into prompts saved before it existed.
 _PROGRESS_PROMPT = (
-    "- Progress tracking: every session starts with reports/progress.md; keep it "
-    "updated with the objective, what you did, findings and next steps.\n\n"
+    "- Progress tracking: append to reports/progress.md at the end of every turn "
+    "with progress_append, at most 2 short lines of what you did (Done only).\n\n"
 )
 
 # Tool names removed by renames, patched in prompts saved by older versions.
@@ -81,6 +81,16 @@ _REMOVED_TOOL_PHRASES = (
     ("- POCs: poc_exec (create and edit them with write/edit).\n",
      "- POCs: create and edit them with write/edit.\n"),
     (", nmap.\n", ".\n"),
+    ("- Progress tracking: every session starts with reports/progress.md; keep it "
+     "updated with the objective, what you did, findings and next steps.",
+     "- Progress tracking: append to reports/progress.md at the end of every turn "
+     "with progress_append, at most 2 short lines of what you did (Done only)."),
+    ("- reports/ — reports, progress notes and findings documents. Keep "
+     "reports/progress.md updated with the objective, what you did, findings and "
+     "next steps; every session starts with that file.",
+     "- reports/ — reports, progress notes and findings documents. progress.md is "
+     "append-only and is maintained with progress_append (1-2 short Done lines per "
+     "turn)."),
     ("output over 1 MB is saved to cache/",
      "output over 50 KB is saved in full to cache/"),
     ("output capped at 1 MB with the full output saved to cache/ when larger",
@@ -228,7 +238,9 @@ _DEFAULTS = {
             "directory' in Settings > Safety. bash <command> [workdir, timeout] runs a "
             "shell command (120 s default, 600 s max; external workdir needs the same "
             "Safety flag; destructive commands are blocked; output over 50 KB is saved "
-            "in full to cache/ and the result names the cache file).\n"
+            "in full to cache/ and the result names the cache file); progress_append "
+            "<text> appends 1-2 short Done lines to reports/progress.md at the end "
+            "of a turn.\n"
             "- Network: list_interfaces, scan_interface, scan_ip, stop_scan, "
             "port_scan(tcp|udp) (returns common ports immediately then continues full "
             "scan in background — results via check_machine), ping, nslookup, "

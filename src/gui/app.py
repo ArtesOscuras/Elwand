@@ -581,6 +581,12 @@ def _wifi_monitor_running():
         return False
 
 
+_PROGRESS_NOTE = (
+    "\n\n[progress] Before finishing, call progress_append with at most 2 "
+    "short lines of what you did (Done only)."
+)
+
+
 class App(tk.Tk):
     def __init__(self):
         fonts.register_before_tk()
@@ -5204,6 +5210,8 @@ class App(tk.Tk):
         def _on_tool(name, args, result):
             if stop is not None and stop.is_set():
                 return
+            if name == "progress_append":
+                return
             display = _tool_display(name, result)
             tokens = len(result) // 4
             self._safe_after(self.console.tool, name, args, result, display, tokens)
@@ -5221,7 +5229,8 @@ class App(tk.Tk):
         def _clean(text):
             return _tool_xml_re.sub('', text)
         self._inject_context()
-        self._llm_messages.append({"role": "user", "content": prompt})
+        self._llm_messages.append({"role": "user",
+                                   "content": prompt + _PROGRESS_NOTE})
         self._new_llm_request_id()
         self._llm_session()
         self._save_session()
@@ -5303,7 +5312,8 @@ class App(tk.Tk):
         self._llm_running = True
         self._agent_stop_event = threading.Event()
         self._inject_context()
-        self._llm_messages.append({"role": "user", "content": prompt})
+        self._llm_messages.append({"role": "user",
+                                   "content": prompt + _PROGRESS_NOTE})
         self._new_llm_request_id()
         self._llm_session()
         self._save_session()

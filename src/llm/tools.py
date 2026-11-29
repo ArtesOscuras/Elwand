@@ -149,6 +149,24 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "progress_append",
+            "description": (
+                "Append 1-2 short lines (Done only) to reports/progress.md at the end "
+                "of a turn. Do not rewrite the file and do not use Goal/Next/headings; "
+                "Elwand appends what you pass, capped at two lines."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "One or two short lines describing what was done (Done only)"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "add_user",
             "description": "Add a user to the inventory.",
             "parameters": {
@@ -917,7 +935,7 @@ CONSULTOR_TOOLS = frozenset({
     "check_status", "check_machine", "check_domain", "check_inventory",
     "check_hash", "check_shells", "check_navigations", "check_fuzz_results",
     "webfetch", "websearch", "list_repo",
-    "read", "grep", "glob",
+    "read", "grep", "glob", "progress_append",
     "nslookup", "list_interfaces", "ping",
     "dicma_generate_users", "dicma_find_related",
     "dicma_generate_passwords", "dicma_generate_rules",
@@ -1481,6 +1499,44 @@ def _edit(args, ctx=None):
     replacements = count if replace_all else 1
     return (f"Edited file successfully: {_display_path(path)}\n"
             f"Replacements: {replacements}\n{_diff_preview(old, new)}")
+
+
+_PROGRESS_MAX_LINES = 2
+_PROGRESS_MAX_LINE = 300
+
+
+@register("progress_append")
+def _progress_append(args, ctx=None):
+    text = args.get("text", "")
+    if not isinstance(text, str):
+        text = str(text or "")
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip().strip("`").strip()
+        line = re.sub(r"^[-*+]\s+", "", line).strip()
+        line = re.sub(r"^(?:done|progress)\s*:\s*", "", line, flags=re.I).strip()
+        if not line:
+            continue
+        if re.match(r"^(?:goal|next)\s*:", line, flags=re.I):
+            continue
+        if len(line) > _PROGRESS_MAX_LINE:
+            line = line[:_PROGRESS_MAX_LINE].rstrip()
+        lines.append(f"- {line}")
+        if len(lines) >= _PROGRESS_MAX_LINES:
+            break
+    if not lines:
+        return "Nothing to append."
+    from src.elwand_paths import reports_dir
+    path = reports_dir() / "progress.md"
+    try:
+        if not path.exists():
+            path.write_text("# Progress\n\n", encoding="utf-8")
+        with open(path, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+    except OSError as e:
+        return f"Error writing progress: {e}"
+    return "Progress appended."
 
 
 @register("add_user")
