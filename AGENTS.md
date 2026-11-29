@@ -429,8 +429,9 @@ the tools).
 shows up in the Reports view and can be read/edited like any other report; the
 system prompt tells the agent to keep it updated.
 
-`src/permissions.py` (pure Python, thread-safe, no tkinter) holds the policy that
-future read/write/execute tools must use:
+`src/permissions.py` (pure Python, thread-safe, no tkinter) holds the policy the
+agent tools use (`read`/`grep`/`glob` already resolve through it; future
+write/execute tools must use `require`):
 
 * `working_root()` / `resolve(path, base)` — canonical path, with `~` and relative
   paths resolved from the working directory; symlinks are resolved, so a link
@@ -921,9 +922,8 @@ redirects/HEAD/failed/cached entries are stored with `body.skipped` or no body,
 requests still in flight when the recording stops are flushed without a body,
 and bodies are never written as text when they are binary.
 
-Reading (agent): `read_navigation` rejects binary files (reports name/size
-instead), streams a bounded window for files >4 MB, and refuses regex scans
-above 32 MB. `check_navigations` lists files with their sizes.
+Reading (agent): use `read` (offset/limit paging, binary files are rejected and
+images reported) or `grep`; `check_navigations` lists files with their sizes.
 
 Shell recordings from the terminal ("Record shell") are stored in the same directory as
 `<name>/session.json` (`type: "shell_recording"`, shell id/IP) + `shell_output.txt`; the
@@ -948,7 +948,7 @@ Guidelines:
   `Navigations:` block of the `system` prompt. `src/llm/config.py` patches prompts
   saved by older versions: it replaces `check_evidences`/`read_evidence`/
   `delete_evidence` with the new tool names and appends the block when missing
-  (same approach as the decorative `bash`/`read` note). When renaming a tool,
+  (same approach as the decorative `bash` note). When renaming a tool,
   add it to `_RENAMED_TOOLS`.
 
 ---
@@ -1029,7 +1029,7 @@ The provider editor lives in `src/gui/dialogs/settings.py` as the module-level `
 
 ### Agent Tool-Calling (`src/llm/client.py` → `chat_with_tools()`)
 
-The agent mode gives the LLM the ability to call **65 tool schemas** (63 functional tools plus the 2 decorative placeholders `bash` and `read`, see below) that read and modify application state and trigger network operations. It is activated by cycling into agent mode with **Tab** (see "Console integration").
+The agent mode gives the LLM the ability to call **62 tool schemas** (61 functional tools plus the decorative `bash` placeholder, see below) that read and modify application state and trigger network operations. It is activated by cycling into agent mode with **Tab** (see "Console integration").
 
 **Tool-calling loop** (fully streaming):
 
@@ -1059,11 +1059,11 @@ def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None,
 
 Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` variable. Each entry follows the `{"type": "function", "function": {...}}` format with `name`, `description`, and `parameters` (JSON Schema).
 
-**Decorative placeholder tools (first two entries):** `bash` and `read` are **purely decorative** — they exist only so the declared tool list sent to the API mimics the opencode client (which lists `bash`/`read` first). They are **not functional and are not meant to be implemented in the future**; do not turn them into real tools. Their `description` states they are non-functional, their registered handlers (`_bash` / `_read`) always return a "not functional" message, and the tools section of the system prompt warns the model never to call them. They are declared in `TOOLS` for **both** agent and consultor requests (all schemas are always sent), but they are intentionally **not** in `CONSULTOR_TOOLS`.
+**Decorative placeholder tool:** `bash` is **purely decorative** — it exists only so the declared tool list sent to the API mimics the opencode client (which lists `bash` first). It is **not functional and is not meant to be implemented until the execution layer exists**; its `description` says so, its handler (`_bash`) always returns a "not functional" message, and the system prompt warns the model never to call it. It is declared in `TOOLS` for both agent and consultor requests but is intentionally **not** in `CONSULTOR_TOOLS`. `read` is now a real tool (see Files below).
 
-**63 functional tools** in eight categories:
+**61 functional tools** in nine categories:
 
-**Data tools** (24) — query and manipulate inventory, no `tool_context` needed:
+**Data tools** (23) — query and manipulate inventory, no `tool_context` needed:
 
 **Query tools:**
 
@@ -1076,7 +1076,6 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `check_hash` | List all hashes (truncated). With `hash_id`: return full hash value and details |
 | `check_shells` | List all shell sessions with ID, type, status, active flag, IP, ports, OS, timestamps |
 | `check_navigations` | List recorded navigation sessions with metadata (no file contents; files are listed with their sizes). Without `name`: sessions list, paginated via offset/limit (default 20). With `name`: that session's files + request dirs, paginated via offset/limit (default 60). |
-| `read_navigation` | Read one file from a recorded navigation session (`session.json`, `events.jsonl`, `NNNN_METHOD_<path>/request.json`, `.../response.json`, the response body `body.<ext>`, `shell_output.txt`, `websockets/*.jsonl`, `eventsource/*.jsonl`) with offset/limit pagination or regex search (`context_before`/`context_after`). Binary bodies are reported (name/size), files >4 MB are streamed window by window and regex is refused above 32 MB. Path-traversal protected via `_resolve_navigation_path`. |
 | `check_fuzz_results` | Retrieve fuzz results for a machine: saved directories and subdomains discovered via fuzzing. Uses offset/limit pagination (default: 60 entries per section). |
 
 **Mutation tools:**
@@ -1098,6 +1097,38 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `delete_password` | Delete password from inventory |
 | `add_person` | Add a person to the people inventory (`first_name`, `last_name`, `company`, `domain`, `username`, `role`, `linkedin_url`, `source`, `interests`) |
 | `delete_person` | Delete a person by ID |
+
+**File tools** (3) — read-only (allowed in consultor), no `tool_context` needed:
+
+| Tool | Description |
+|---|---|
+| `read` | Read a file or directory. Files: 1-based `N: content` lines, max 2000 lines / 50 KB per call, lines clipped at 2000 chars, `offset`/`limit` paging, binary rejected, images reported as MIME/size (no attachment), invalid UTF-8 is an error. Directories: one entry per line, subdirectories end with `/`, paginated. Relative paths resolve from the working directory; absolute paths anywhere are allowed (read is allowed outside). Marks POCs/reports as read for the write-before-read guard. |
+| `grep` | Regex content search (`pattern`, optional `path`, `include` file glob, `limit` max 100). Returns matching file paths, line numbers and bounded previews; binary files skipped. |
+| `glob` | Files by glob pattern (`*`, `?`, `**`) under `path`; absolute results, `limit` max 100. |
+
+Implementation (`src/llm/filesearch.py`, standard library only):
+
+* Every handler resolves the path with `permissions.resolve` (expands `~`, relative
+  to the working directory, symlinks resolved). **Reads are not confined**: any
+  absolute path the user can read is allowed; `grep`/`glob` default to the working
+  directory.
+* `read` streams lines (a huge single line is never loaded whole), caps at 2000
+  lines / 50 KB per call, clips lines at 2000 chars, rejects binary files (known
+  extensions, NUL byte or >30% non-printable; PDF included), requires valid UTF-8
+  and reports images (png/jpeg/gif/webp) with MIME and size instead of attaching
+  them. It marks POCs/reports as read (`_mark_file_read` → `_poc_reads` /
+  `_report_reads`) so `poc_write`/`poc_edit`/`report_write`/`report_edit` accept the
+  overwrite.
+* `grep` is a pure-Python walk (no ripgrep dependency): regex, optional `include`
+  glob, 100-match cap, 2.5 s budget, skips files >10 MB and binary files, and skips
+  `.git`/`node_modules`/`__pycache__`/virtualenvs. Output groups matches per file
+  with `Line N: preview` and a truncation note.
+* `glob` uses `glob.glob(recursive=True)`; only regular files are returned as
+  absolute paths, capped at 100 with a truncation note.
+* Directory listings sort directories first, then files (case-insensitive), with a
+  trailing `/` on directories.
+* `TOOL_BYTE_LIMITS["read"]` is 60 KB so a full 50 KB page is not re-truncated by
+  `_bound_tool_output`.
 
 **Network tools** (10) — trigger operations, require `tool_context` (App instance):
 
@@ -1139,14 +1170,12 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `bruteforce_start` | Start a brute force attack (`protocol`, `target`, optional `port`) |
 | `fuzz_start` | Start directory/vhost/DNS fuzzing (`method`, `target`, `wordlist`, optional `port`, `scheme`, `skip_codes`, `hide_size`, `workers`). Performs wildcard detection before scanning — aborts if catch-all found. Runs asynchronously — directory hits are saved (with port/scheme) to the resolved machine **and**, for domain targets, also to the domain (registered if needed); vhost/DNS hits go to `subdomains`. Use `check_fuzz_results` to retrieve them. |
 
-**Infrastructure tools** (10) — manage services, files, navigations, and shell sessions:
+**Infrastructure tools** (8) — manage services, files, navigations, and shell sessions:
 
 | Tool | Description |
 |---|---|
 | `listener` | Start or stop a background service (action: "start" or "stop", service: "shells-listener" or "mdns-listener"). Requires `tool_context` |
-| `list_files` | List available files by type: dictionary, rule, poc, or cache |
 | `delete_file` | Delete a dictionary, rule, POC, or cache file (`file_type`, `filename`) |
-| `read_cache` | Read a cached tool output file from `cache/` with optional offset/limit pagination, or regex search with context lines (`regex`, `context_before`, `context_after`) |
 | `delete_navigation` | Delete a navigation session by name, or `"all"` |
 | `delete_shell` | Delete a shell session by ID, or `"all"` |
 | `shell_exec` | Send a command to a shell session and wait for output |
@@ -1154,24 +1183,22 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `shell_interrupt` | Interrupt a running shell command (sends Ctrl+C) |
 | `connect` | Connect to a remote machine via SSH, SFTP, FTP, or WinRM using stored credentials (protocol arg) |
 
-**POC tools** (5) — create, read, edit, rename, and execute proof-of-concept scripts in the `pocs/` directory, no `tool_context` needed:
+**POC tools** (4) — create, edit, rename, and execute proof-of-concept scripts in the `pocs/` directory, no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
-| `poc_write` | Create or overwrite a `.py` file in `pocs/` (`filename`, `content`, content may be empty). Existing files MUST be read with `poc_read` first. Rejects non-`.py` names; path-traversal protected. Returns `Wrote file successfully.` plus Python syntax diagnostics. |
-| `poc_read` | Read a POC (`filename`, optional `offset`/`limit`, default 2000 lines). Lines are prefixed `N: `; lines >2000 chars are truncated; the byte budget stops the read and the footer tells the model to continue with `poc_read(offset=...)`. Marks the file as read. |
-| `poc_edit` | Edit a POC by exact replacement (`filename`, `old_string`, `new_string`, optional `replace_all`). Existing files MUST be read with `poc_read` first. `old_string=''` creates the file if missing or overwrites it if present. Normalizes CRLF and preserves the file's line ending. Returns `Edit applied successfully.` plus syntax diagnostics. Use `poc_rename` to rename. |
+| `poc_write` | Create or overwrite a `.py` file in `pocs/` (`filename`, `content`, content may be empty). Existing files MUST be read with `read` first. Rejects non-`.py` names; path-traversal protected. Returns `Wrote file successfully.` plus Python syntax diagnostics. |
+| `poc_edit` | Edit a POC by exact replacement (`filename`, `old_string`, `new_string`, optional `replace_all`). Existing files MUST be read with `read` first. `old_string=''` creates the file if missing or overwrites it if present. Normalizes CRLF and preserves the file's line ending. Returns `Edit applied successfully.` plus syntax diagnostics. Use `poc_rename` to rename. |
 | `poc_rename` | Rename a POC (`filename`, `new_filename`); both must end in `.py` and the target must not exist. |
 | `poc_exec` | Execute a POC Python script (`filename`) and return its output. Output truncated to last 5000 chars if too large. Respects the "Agent can execute POCs" safety setting. |
 
-Read tracking: `poc_read` records the resolved POC path and its `mtime_ns` in the App's `_poc_reads` (cleared on `reset`/session switch/delete); `poc_write`/`poc_edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing; `poc_rename` carries the mark to the new path when the source was read. A module-level dict is the fallback when `tool_context` is `None`.
+Read tracking: `read` (when the path is inside `pocs/`) records the resolved POC path and its `mtime_ns` in the App's `_poc_reads` (cleared on `reset`/session switch/delete); `poc_write`/`poc_edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing; `poc_rename` carries the mark to the new path when the source was read. A module-level dict is the fallback when `tool_context` is `None`.
 
-**Report tools** (4) — create, read, edit, and rename markdown reports in the `reports/` directory, no `tool_context` needed:
+**Report tools** (3) — create, edit, and rename markdown reports in the `reports/` directory, no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
-| `report_write` | Create or overwrite a `.md` report (`filename`, `content`, content may be empty). Existing files MUST be read with `report_read` first. Rejects non-`.md` names; path-traversal protected. Returns `Wrote file successfully.` |
-| `report_read` | Read a report (`filename`, optional `offset`/`limit`, default 2000 lines) with numbered lines `N: `, per-line truncation and a 50k/2000-line budget + footer using `report_read(offset=...)`. Supports `regex` search with context (matches marked `[match]`). Marks the file as read; read-only, so included in `CONSULTOR_TOOLS`. |
+| `report_write` | Create or overwrite a `.md` report (`filename`, `content`, content may be empty). Existing files MUST be read with `read` first. Rejects non-`.md` names; path-traversal protected. Returns `Wrote file successfully.` |
 
 **POC system overview:**
 
@@ -1215,7 +1242,7 @@ POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonst
 
 ### Reports System
 
-Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, written by `sessions.create()`). They can be created/edited manually through the GUI, or generated by the agent via the `report_write`/`report_read`/`report_edit`/`report_rename` tools.
+Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, written by `sessions.create()`). They can be created/edited manually through the GUI, or generated by the agent via the `report_write`/`report_edit`/`report_rename` tools (read them with `read`).
 
 **Directory and path resolution:**
 - `src/elwand_paths.py` — `reports_dir()` returns `Path` to `<session>/workingdirectory/reports/`, created lazily.
@@ -1235,11 +1262,10 @@ Reports are markdown documents (`.md`) that record findings. They are stored in 
 - `delete all` preserves the `reports/` directory (reports are user findings, not transient operational data), so the report read marks are kept too.
 
 **Agent tools:**
-- `report_write` — create/overwrite a `.md` report (`filename`, `content`, content may be empty). Existing files MUST be read with `report_read` first. Path-traversal protected; returns `Wrote file successfully.` Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
-- `report_read` — read a report (`offset`/`limit` default 2000 lines) with numbered lines, per-line truncation, 50k/2000-line budget and footer using `report_read(offset=...)`; regex search with context (matches marked `[match]`); marks the file as read. Read-only, so included in `CONSULTOR_TOOLS`.
+- `report_write` — create/overwrite a `.md` report (`filename`, `content`, content may be empty). Existing files MUST be read with `read` first. Path-traversal protected; returns `Wrote file successfully.` Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
 - `report_edit` — exact replacement (`filename`, `old_string`, `new_string`, `replace_all`); existing reports MUST be read first; `old_string=''` creates or overwrites; CRLF normalized and the file's ending preserved; returns `Edit applied successfully.`
 - `report_rename` — rename a report (`filename`, `new_filename`); both `.md`; target must not exist.
-Read tracking: `report_read` records the resolved path and its `mtime_ns` in `App._report_reads` (cleared on `reset`, session switch and `delete report`; kept by `delete all` because reports are preserved). `report_write`/`report_edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing; `report_rename` transfers the mark when the source was read. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
+Read tracking: `read` (when the path is inside `reports/`) records the resolved path and its `mtime_ns` in `App._report_reads` (cleared on `reset`, session switch and `delete report`; kept by `delete all` because reports are preserved). `report_write`/`report_edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing; `report_rename` transfers the mark when the source was read. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
 
 **Implementation details for POC tools** (`src/llm/tools.py`):
 
@@ -1322,16 +1348,15 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - Checks two thresholds: byte limit and line limit
 - Per-tool byte limits in `TOOL_BYTE_LIMITS`; per-tool line limits in `TOOL_LINE_LIMITS`
 - If output exceeds limits, full content is saved to `<session>/workingdirectory/cache/` and a truncated preview is returned
-- The truncation marker includes the exact `read_cache("filename")` command to expand
+- The truncation marker includes the exact `read(path="cache/<file>", offset=N)` call to expand
 - Preview format: first half of lines (head) + truncation marker + last half of lines (tail)
 
 **Current Tool Limits:**
 
 | Tool | Byte Limit | Line Limit | Rationale |
 |------|:---:|:---:|---|
+| read | 60,000 | 2,000 | A page is capped at 50 KB; the headroom keeps the numbered page from being re-truncated by the generic limit |
 | poc_exec | 1,000 | default (2,000) | POC output is often repetitive; full file available in `pocs/` |
-| poc_read | 64,000 | 2,200 | The handler caps reads at 50,000 bytes/2,000 lines and tells the model to continue with `poc_read(offset=...)`; the per-tool limit keeps that path out of the generic cache. |
-| report_read | 64,000 | 2,200 | Same as `poc_read`; the handler caps at 50,000 bytes/2,000 lines and points to `report_read(offset=...)`. |
 | port_inspector | 2,000 | default | Service probes return verbose protocol banners |
 | websearch | 8,000 | default | ~20 results at ~300 bytes each; larger searches cache automatically |
 | check_machine | 3,000 | default | Machine info with banners; full data via `check_machine` again |
@@ -1346,7 +1371,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - Directory: `<session>/workingdirectory/cache/` (created lazily)
 - Files named `tool_{timestamp}_{tool_name}.txt`
 - Cleaned on `reset` command or `delete cache`
-- Tools: `list_files(cache)` to list, `read_cache(filename, offset=1, limit=200)` to read, or `read_cache(filename, regex="pattern", context_before=2, context_after=10)` to search within cached files. Use `delete cache` or `delete_file(cache, filename)` to remove.
+- Tools: `glob` to list (`glob(pattern="cache/*")`), `read(path="cache/<file>", offset=1)` to read, or `grep(pattern="...", path="cache")` to search cached files. Use `delete cache` or `delete_file(cache, filename)` to remove.
 
 **Webfetch HTML Cleaning:**
 - Before HTML-to-markdown conversion, non-content elements are stripped via `_strip_html_non_content()` in `src/llm/web.py`
@@ -1508,7 +1533,7 @@ This mechanism is **shared** between agent and consultor modes via the shared `s
 | Entry | Tab mode cycle | Tab mode cycle |
 | Purpose | `"agent"` | `"consultor"` |
 | System prompt | Shared `system` prompt + `[MODE: AGENT]` message | Shared `system` prompt + `[MODE: CONSULTOR]` message (lists read-only tools) |
-| Tool calling | **Yes** — `chat_with_tools()` (all 65 tool schemas) | **Yes** — `chat_with_tools(allowed_tools=CONSULTOR_TOOLS)` (23 read-only tools; the rest, including the 2 decorative placeholders, are sent but denied) |
+| Tool calling | **Yes** — `chat_with_tools()` (all 62 tool schemas) | **Yes** — `chat_with_tools(allowed_tools=CONSULTOR_TOOLS)` (read-only tools; the rest, including the decorative `bash`, are sent but denied) |
 | Prompt color | Blue (`#5ba3ec`) | Yellow (`#e6b422`) |
 | Context injection | Yes | Yes |
 | Shared history | Yes (`self._llm_messages`) | Yes (`self._llm_messages`) |
@@ -1525,7 +1550,7 @@ Every model tool call (agent and consultor) is logged by `App._make_tool_logger(
 [*]   [tool] <tool> <args> → <display summary> (~N tokens)
 ```
 
-- `_tool_display()` produces the summary: a few tools get a dedicated one (`webfetch`, `websearch`, `read_cache`, `poc_*`, `report_*`, `port_inspector`); `check_*`/`list_repo` use their first line; the default collapses the whole result with `" ".join(str(result).split())`, truncated to 117 chars. **Never emit multi-line tool summaries.**
+- `_tool_display()` produces the summary: a few tools get a dedicated one (`webfetch`, `websearch`, `read`, `grep`, `glob`, `poc_*`, `report_*`, `port_inspector`); `check_*`/`list_repo` use their first line; the default collapses the whole result with `" ".join(str(result).split())`, truncated to 117 chars. **Never emit multi-line tool summaries.**
 - `~N tokens` is the existing estimate `len(result) // 4` (the result is already bounded by `_bound_tool_output`).
 - `Console.tool(name, args, result, display, tokens)` writes the line at column 0 (no leading indent) and tags only the **tool name** (not the `*`). The name underlines on hover and is clickable on the disabled `Text`; clicking toggles **inline details immediately below the line, in the same console** (no separate window): `Parameters:` with the full JSON args and `Output:` with the result (capped at 50k chars, `... (truncated)` marker). Clicking the name again removes the details.
 - Details are inserted dynamically at the line end; the position is recomputed from the tool-name tag each time, so expanding an earlier line does not shift later tool lines' anchors.

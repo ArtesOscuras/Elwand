@@ -275,8 +275,8 @@ class LLMClient:
             result.append({"role": "system", "content": (
                 "[MODE: CONSULTOR] You may use only read-only tools for research and "
                 "inspection: check_status, check_machine, check_domain, check_inventory, "
-                "check_hash, check_shells, check_navigations, read_navigation, check_fuzz_results, webfetch, "
-                "websearch, list_repo, read_cache, list_files, poc_read, report_read, nslookup, "
+                "check_hash, check_shells, check_navigations, check_fuzz_results, webfetch, "
+                "websearch, list_repo, read, grep, glob, nslookup, "
                 "list_interfaces, ping, dicma_generate_users, dicma_find_related, "
                 "dicma_generate_passwords, dicma_generate_rules. All mutation, scanning, "
                 "and attack tools are disabled — do NOT attempt to call them."

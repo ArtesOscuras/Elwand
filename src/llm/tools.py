@@ -29,18 +29,65 @@ TOOLS = [
         "function": {
             "name": "read",
             "description": (
-                "Decorative placeholder tool. It is listed only for compatibility "
-                "and is NOT functional in Elwand — never call it. If invoked it "
-                "returns an error. Always use Elwand's native tools instead."
+                "Read a file or directory from the local filesystem. Text lines are "
+                "returned as '<line>: <content>' (up to 2000 lines / 50 KB per call; "
+                "lines are clipped at 2000 characters). Use offset to continue a large "
+                "file, and grep/glob to locate files. Directories are listed one entry "
+                "per line with a trailing '/' for subdirectories. Binary files are "
+                "rejected; images are reported with their MIME type and size (Elwand "
+                "cannot display attachments). Relative paths resolve from the working "
+                "directory; absolute paths anywhere are allowed."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filePath": {"type": "string", "description": "Path of the file to read (ignored)."},
-                    "offset": {"type": "integer", "description": "Line offset to start from (ignored)."},
-                    "limit": {"type": "integer", "description": "Maximum lines to read (ignored)."},
+                    "path": {"type": "string", "description": "File or directory path"},
+                    "offset": {"type": "integer", "description": "Line (or directory entry) to start from, 1-indexed (default 1)"},
+                    "limit": {"type": "integer", "description": "Maximum lines/entries to return (default and max 2000)"},
                 },
-                "required": ["filePath"],
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": (
+                "Search file contents with a regular expression. Returns matching file "
+                "paths and line numbers with a bounded line preview. Use 'include' to "
+                "filter by file glob (for example '*.js' or '*.{ts,tsx}') and 'limit' "
+                "to bound matches (max 100). Binary files are skipped."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression to search for"},
+                    "path": {"type": "string", "description": "File or directory to search (default: the working directory)"},
+                    "include": {"type": "string", "description": "Only search files matching this glob, e.g. '*.py'"},
+                    "limit": {"type": "integer", "description": "Maximum matches to return (default and max 100)"},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": (
+                "Find files by glob pattern (supports '**' recursion, for example "
+                "'**/*.py'). Returns absolute paths; 'limit' bounds the result (max 100). "
+                "Relative patterns resolve under 'path' (default: the working directory)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern, e.g. '**/*.md'"},
+                    "path": {"type": "string", "description": "Directory to search from (default: the working directory)"},
+                    "limit": {"type": "integer", "description": "Maximum results (default and max 100)"},
+                },
+                "required": ["pattern"],
             },
         },
     },
@@ -210,7 +257,7 @@ TOOLS = [
         "function": {
             "name": "check_navigations",
             "description": (
-                "List recorded navigation sessions (metadata only — use read_navigation for "
+                "List recorded navigation sessions (metadata only — use read for "
                 "file contents). A navigation session is a browsing session captured by "
                 "Elwand's Webrecorder: session.json holds the target, browser, timestamps, "
                 "page navigations, TLS certificates/security state, and WebSocket/EventSource "
@@ -760,73 +807,6 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "list_files",
-            "description": "List available files by type: wordlist dictionaries, hashcat rules, POC scripts, or cached tool outputs.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_type": {
-                        "type": "string",
-                        "enum": ["dictionary", "rule", "poc", "cache"],
-                        "description": "Type of files: dictionary (wordlists), rule (hashcat), poc (Python scripts), cache (truncated tool outputs)",
-                    },
-                },
-                "required": ["file_type"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_cache",
-            "description": "Read a cached tool output file from cache/. Use offset/limit to paginate, or regex with context_before/context_after to search for specific content.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "Filename from list_files(cache) or the truncation marker"},
-                    "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default 1). Ignored if regex is set."},
-                    "limit": {"type": "integer", "description": "Max lines to read (default 200). Ignored if regex is set."},
-                    "regex": {"type": "string", "description": "Optional regex pattern to search within the file. When set, returns matching lines with surrounding context instead of offset/limit pagination."},
-                    "context_before": {"type": "integer", "description": "Lines to show before each regex match (default: 2)"},
-                    "context_after": {"type": "integer", "description": "Lines to show after each regex match (default: 10)"},
-                },
-                "required": ["filename"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_navigation",
-            "description": (
-                "Read one file from a recorded navigation session (these are recorded "
-                "artifacts, not live pages — use webfetch for live content). Readable files: "
-                "session.json (recording metadata), events.jsonl (raw CDP event log), "
-                "NNNN_METHOD_<path>/request.json, .../response.json, the response body "
-                "(body.html, body.json, body.js, body.png, body.bin...), shell_output.txt, "
-                "websockets/<id>.jsonl and eventsource/<id>.jsonl. Use offset/limit to page "
-                "through long files, or regex with context_before/context_after to search. "
-                "Binary bodies are reported (size/name) instead of decoded. List sessions "
-                "with check_navigations."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "description": "Navigation session name (from check_navigations)"},
-                    "filename": {"type": "string", "description": "Relative file path within the session, e.g. 'session.json' or '0001_GET_root/request.json'"},
-                    "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default 1). Ignored if regex is set."},
-                    "limit": {"type": "integer", "description": "Max lines to read (default 200). Ignored if regex is set."},
-                    "regex": {"type": "string", "description": "Optional regex pattern to search within the file. When set, returns matching lines with surrounding context instead of offset/limit pagination."},
-                    "context_before": {"type": "integer", "description": "Lines to show before each regex match (default: 2)"},
-                    "context_after": {"type": "integer", "description": "Lines to show after each regex match (default: 10)"},
-                },
-                "required": ["name", "filename"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "delete_file",
             "description": "Delete a file by type: dictionary, rule, poc, or cache.",
             "parameters": {
@@ -941,7 +921,7 @@ TOOLS = [
             "description": (
                 "Create or overwrite a proof-of-concept Python file in the pocs/ "
                 "directory. If the file already exists, you MUST read it with "
-                "poc_read first; otherwise the write is rejected. Content may "
+                "read first; otherwise the write is rejected. Content may "
                 "be empty."
             ),
             "parameters": {
@@ -957,33 +937,10 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "poc_read",
-            "description": (
-                "Read a proof-of-concept Python file from the pocs/ directory. "
-                "Lines are returned prefixed with their 1-based line number as "
-                "'N: content'; do not include the 'N: ' prefix in poc_edit "
-                "old_string/new_string. Default 2000 lines; lines longer than "
-                "2000 characters are truncated. If the result is truncated, "
-                "call again with offset to continue reading."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The filename to read (e.g. 'cve_2024_1234.py')"},
-                    "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default 1)"},
-                    "limit": {"type": "integer", "description": "Maximum number of lines to read (default 2000)"},
-                },
-                "required": ["filename"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "poc_edit",
             "description": (
                 "Edit a POC file by exact string replacement in the pocs/ "
-                "directory. You MUST read the file with poc_read before editing "
+                "directory. You MUST read the file with read before editing "
                 "it. If the file does not exist and old_string is empty, the "
                 "file is created; with an existing file, an empty old_string "
                 "overwrites it. Line endings are normalized and the file's "
@@ -1043,7 +1000,7 @@ TOOLS = [
             "description": (
                 "Create or overwrite a markdown report file in the reports/ "
                 "directory. If the file already exists, you MUST read it with "
-                "report_read first; otherwise the write is rejected. Content "
+                "read first; otherwise the write is rejected. Content "
                 "may be empty. Use only when the user requests a report."
             ),
             "parameters": {
@@ -1059,37 +1016,10 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "report_read",
-            "description": (
-                "Read a markdown report from the reports/ directory. Lines are "
-                "returned prefixed with their 1-based line number as "
-                "'N: content'; do not include the 'N: ' prefix in report_edit "
-                "old_string/new_string. Default 2000 lines; lines longer than "
-                "2000 characters are truncated; if the result is truncated, "
-                "call again with offset. Supports regex search with context "
-                "lines (matching lines are marked [match])."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "filename": {"type": "string", "description": "The filename to read (e.g. 'recon_report.md')"},
-                    "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default 1)"},
-                    "limit": {"type": "integer", "description": "Maximum number of lines to read (default 2000)"},
-                    "regex": {"type": "string", "description": "Optional regex to search for; returns matching lines with context."},
-                    "context_before": {"type": "integer", "description": "Lines before each regex match (default 2)"},
-                    "context_after": {"type": "integer", "description": "Lines after each regex match (default 10)"},
-                },
-                "required": ["filename"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "report_edit",
             "description": (
                 "Edit a report by exact string replacement in the reports/ "
-                "directory. You MUST read the file with report_read before "
+                "directory. You MUST read the file with read before "
                 "editing it. If the file does not exist and old_string is "
                 "empty, the file is created; with an existing file, an empty "
                 "old_string overwrites it. Line endings are normalized and the "
@@ -1131,9 +1061,9 @@ _HANDLERS = {}
 
 CONSULTOR_TOOLS = frozenset({
     "check_status", "check_machine", "check_domain", "check_inventory",
-    "check_hash", "check_shells", "check_navigations", "read_navigation", "check_fuzz_results",
+    "check_hash", "check_shells", "check_navigations", "check_fuzz_results",
     "webfetch", "websearch", "list_repo",
-    "read_cache", "list_files", "poc_read", "report_read",
+    "read", "grep", "glob",
     "nslookup", "list_interfaces", "ping",
     "dicma_generate_users", "dicma_find_related",
     "dicma_generate_passwords", "dicma_generate_rules",
@@ -1168,22 +1098,15 @@ MAX_SHELL_CHARS = 5000
 MAX_TOOL_LINES = 2000
 MAX_TOOL_BYTES = 50 * 1024
 TOOL_BYTE_LIMITS = {
+    "read": 60 * 1024,
     "poc_exec": 2000,
     "port_inspector": 2000,
     "check_machine": 3000,
     "websearch": 8000,
     "webfetch": 3000,
-    "read_cache": 6000,
-    "read_navigation": 6000,
-    "poc_read": 64 * 1024,
-    "report_read": 64 * 1024,
 }
 TOOL_LINE_LIMITS = {
     "webfetch": 60,
-    "read_cache": 200,
-    "read_navigation": 200,
-    "poc_read": 2200,
-    "report_read": 2200,
 }
 
 
@@ -1208,7 +1131,8 @@ def _bound_tool_output(output, tool_name):
         return output
     head = line_limit // 2
     tail = max(0, line_limit // 2 - 1)
-    marker = f"\n... output truncated ({len(lines)} lines, {byte_len} bytes). To read the rest: read_cache(\"{filename}\")\n"
+    marker = (f"\n... output truncated ({len(lines)} lines, {byte_len} bytes). "
+              f"To read the rest: read(path=\"cache/{filename}\", offset=N)\n")
     preview = "\n".join(lines[:head])
     if tail > 0 and len(lines) > head:
         preview += marker + "\n".join(lines[-tail:])
@@ -1223,55 +1147,8 @@ def _bound_tool_output(output, tool_name):
     return preview
 
 
-_NAV_LARGE_FILE = 4 * 1024 * 1024
-_NAV_MAX_REGEX_FILE = 32 * 1024 * 1024
 
 
-def _read_text_window(path, label, args, default_limit=200, byte_budget=5500):
-    """Stream a window of a large text file without loading it into memory."""
-    offset = int(args.get("offset", 1))
-    limit = int(args.get("limit", default_limit)) or default_limit
-    if offset < 1:
-        offset = 1
-    if limit < 1:
-        limit = default_limit
-    out = []
-    used = 0
-    seen = 0
-    hit_budget = False
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                seen += 1
-                if seen < offset:
-                    continue
-                if len(out) >= limit:
-                    break
-                nbytes = len(line.encode("utf-8"))
-                if out and used + nbytes > byte_budget:
-                    hit_budget = True
-                    break
-                out.append(line)
-                used += nbytes
-    except (PermissionError, OSError) as e:
-        return f"Error reading {label}: {e}"
-    if not out:
-        return f"{label} (offset {offset} is beyond the end of the file)"
-    last = offset + len(out) - 1
-    header = f"{label} (lines {offset}-{last}, first {used} bytes"
-    if len(out) >= limit or hit_budget:
-        header += f"; continue with offset={last + 1}"
-    header += "):\n"
-    return header + "".join(out)
-
-
-def _resolve_cache_path(filename):
-    from src.elwand_paths import cache_dir
-    base = str(cache_dir())
-    resolved = os.path.normpath(os.path.join(base, filename))
-    if not resolved.startswith(os.path.normpath(base) + os.sep) and resolved != os.path.normpath(base):
-        return None
-    return resolved
 
 
 def _resolve_navigation_path(name, filename):
@@ -1304,10 +1181,114 @@ def _bash(args, ctx=None):
 
 @register("read")
 def _read(args, ctx=None):
-    return (
-        "The 'read' tool is a decorative placeholder in Elwand and is not "
-        "functional. Do not call it; use Elwand's native tools instead."
-    )
+    """Read a file (paged, numbered) or list a directory (OpenCode-style)."""
+    raw = str(args.get("path", "") or "").strip()
+    if not raw:
+        return "Missing path."
+    try:
+        from src import permissions
+        path = permissions.resolve(raw)
+    except Exception as e:
+        return f"Error: {e}"
+    if not os.path.exists(path):
+        return _missing_file_message(path)
+    try:
+        offset = int(args.get("offset", 1) or 1)
+        limit_raw = args.get("limit")
+        limit = int(limit_raw) if limit_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return "offset and limit must be integers."
+    from src.llm import filesearch
+    try:
+        if filesearch.file_kind(path) == "directory":
+            return filesearch.list_directory(path, offset, limit)
+        result = filesearch.read_file(path, offset, limit)
+    except filesearch.FileSearchError as e:
+        return f"Error: {e}"
+    _mark_file_read(path, ctx)
+    return result
+
+
+@register("grep")
+def _grep(args, ctx=None):
+    pattern = str(args.get("pattern", "") or "")
+    if not pattern:
+        return "Missing pattern."
+    root_arg = str(args.get("path", "") or ".") or "."
+    try:
+        from src import permissions
+        root = permissions.resolve(root_arg)
+    except Exception as e:
+        return f"Error: {e}"
+    if not os.path.exists(root):
+        return _missing_file_message(root)
+    include = str(args.get("include", "") or "") or None
+    try:
+        limit_raw = args.get("limit")
+        limit = int(limit_raw) if limit_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return "limit must be an integer."
+    from src.llm import filesearch
+    try:
+        return filesearch.grep(pattern, root, include, limit)
+    except filesearch.FileSearchError as e:
+        return f"Error: {e}"
+
+
+@register("glob")
+def _glob_files(args, ctx=None):
+    pattern = str(args.get("pattern", "") or "").strip()
+    if not pattern:
+        return "Missing pattern."
+    root_arg = str(args.get("path", "") or ".") or "."
+    try:
+        from src import permissions
+        root = permissions.resolve(root_arg)
+    except Exception as e:
+        return f"Error: {e}"
+    if not os.path.exists(root):
+        return _missing_file_message(root)
+    if os.path.isfile(root):
+        root = os.path.dirname(root) or "."
+    try:
+        limit_raw = args.get("limit")
+        limit = int(limit_raw) if limit_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return "limit must be an integer."
+    from src.llm import filesearch
+    try:
+        return filesearch.glob_files(pattern, root, limit)
+    except filesearch.FileSearchError as e:
+        return f"Error: {e}"
+
+
+def _missing_file_message(path):
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path).lower()
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        names = []
+    hints = [os.path.join(parent, name) for name in names
+             if base and (base in name.lower() or name.lower() in base)][:3]
+    message = f"File not found: {path}"
+    if hints:
+        message += "\n\nDid you mean one of these?\n" + "\n".join(hints)
+    return message
+
+
+def _mark_file_read(path, ctx=None):
+    from src.elwand_paths import pocs_dir, reports_dir
+    real = os.path.realpath(path)
+    for base, mark in ((str(pocs_dir()), _poc_mark_read),
+                       (str(reports_dir()), _report_mark_read)):
+        base = os.path.realpath(base)
+        if real == base or real.startswith(base + os.sep):
+            try:
+                mark(real, ctx)
+            except Exception:
+                pass
+            break
 
 
 @register("add_user")
@@ -2557,7 +2538,8 @@ def _webfetch(args, ctx=None):
         except (PermissionError, OSError):
             pass
         lines.append(preview)
-        lines.append(f"\n... output truncated ({len(body_lines)} lines, {byte_len} bytes). To read the rest: read_cache(\"{filename}\")")
+        lines.append(f"\n... output truncated ({len(body_lines)} lines, {byte_len} bytes). "
+                     f"To read the rest: read(path=\"cache/{filename}\", offset=N)")
         result = "\n".join(lines)
         if challenged or _should_save_directory(
                 url, status, headers=headers, method=method,
@@ -3000,65 +2982,7 @@ def _listener(args, ctx=None):
     return f"{service} {action}ed."
 
 
-def _list_files_common(directory_func, empty_msg, type_label):
-    try:
-        d = str(directory_func())
-        files = sorted(
-            f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f))
-        )
-    except OSError:
-        return f"Could not read directory."
-    if not files:
-        return empty_msg
-    result = f"{type_label} in {d}:\n"
-    for f in files:
-        path = os.path.join(d, f)
-        size = os.path.getsize(path)
-        if size >= 1024 * 1024:
-            size_str = f"{size / (1024 * 1024):.1f} MB"
-        elif size >= 1024:
-            size_str = f"{size / 1024:.0f} KB"
-        else:
-            size_str = f"{size} B"
-        result += f"  {f} ({size_str})\n"
-    return result
 
-
-def _list_files_merged(merged, resolver, empty_msg, type_label):
-    if not merged:
-        return empty_msg
-    result = f"{type_label}:\n"
-    for name, origin in merged.items():
-        path = resolver(name)
-        size = os.path.getsize(str(path)) if path else 0
-        if size >= 1024 * 1024:
-            size_str = f"{size / (1024 * 1024):.1f} MB"
-        elif size >= 1024:
-            size_str = f"{size / 1024:.0f} KB"
-        else:
-            size_str = f"{size} B"
-        suffix = "  (stock)" if origin == "stock" else ""
-        result += f"  {name} ({size_str}){suffix}\n"
-    return result
-
-
-@register("list_files")
-def _list_files(args, ctx=None):
-    ft = args.get("file_type", "")
-    from src.elwand_paths import pocs_dir, cache_dir, list_lst, list_rules
-    if ft == "dictionary":
-        from src.elwand_paths import resolve_lst
-        return _list_files_merged(list_lst(), resolve_lst,
-                                  "No dictionary files found.", "Dictionary files")
-    if ft == "rule":
-        from src.elwand_paths import resolve_rules
-        return _list_files_merged(list_rules(), resolve_rules,
-                                  "No rule files found.", "Rule files")
-    if ft == "poc":
-        return _list_files_common(pocs_dir, "No POC files found.", "POC files")
-    if ft == "cache":
-        return _list_files_common(cache_dir, "No cached files.", "Cached files")
-    return f"Unknown file_type: {ft}. Use dictionary, rule, poc, or cache."
 
 
 def _resolve_poc_path(filename):
@@ -3162,40 +3086,6 @@ def _poc_diagnostics(content, filename):
     return ""
 
 
-def _numbered_read(text, label, filename, offset, limit, tool_name):
-    lines = text.splitlines()
-    total = len(lines)
-    if offset < 1:
-        offset = 1
-    if limit < 1:
-        limit = 2000
-    if limit > 2000:
-        limit = 2000
-    if total and offset > total:
-        return (f"{label} ({total} lines): offset {offset} is beyond the end "
-                f"of the file.", False)
-    header = f"{label} ({total} lines):"
-    parts = [header]
-    used = len(header.encode("utf-8")) + 1
-    end = min(total, offset - 1 + limit)
-    last = offset - 1
-    for idx in range(offset - 1, end):
-        line = lines[idx]
-        if len(line) > _MAX_READ_LINE:
-            line = line[:_MAX_READ_LINE] + " ... (line truncated)"
-        row = f"{idx + 1}: {line}"
-        row_bytes = len(row.encode("utf-8")) + 1
-        if used + row_bytes > _MAX_READ_BYTES:
-            break
-        parts.append(row)
-        used += row_bytes
-        last = idx + 1
-    if last < total:
-        parts.append(
-            f"... Showing lines {offset}-{last} of {total}. Use "
-            f"{tool_name}(filename={filename!r}, offset={last + 1}) to continue.")
-    return ("\n".join(parts), True)
-
 
 def _resolve_report_path(filename):
     from src.elwand_paths import reports_dir
@@ -3206,114 +3096,7 @@ def _resolve_report_path(filename):
     return resolved
 
 
-def _read_text_file(path, label, args, default_limit=200):
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-    except (PermissionError, OSError) as e:
-        return f"Error reading {label}: {e}"
 
-    lines = content.splitlines(keepends=True)
-    total_lines = len(lines)
-    regex = args.get("regex", "").strip()
-
-    if regex:
-        import re
-        try:
-            pattern = re.compile(regex, re.IGNORECASE)
-        except re.error as e:
-            return f"Invalid regex: {e}"
-        ctx_before = max(0, int(args.get("context_before", 2)))
-        ctx_after = max(0, int(args.get("context_after", 10)))
-        matches = [i for i, line in enumerate(lines) if pattern.search(line)]
-        if not matches:
-            return f"{label} ({total_lines} lines, 0 matches for '{regex}')"
-        result = [f"{label} ({total_lines} lines, {len(matches)} matches for '{regex}'):"]
-        shown_until = -1
-        shown_count = 0
-        for m in matches:
-            start = max(0, m - ctx_before)
-            end = min(total_lines, m + ctx_after + 1)
-            if start <= shown_until:
-                start = shown_until + 1
-            if start >= end:
-                continue
-            shown_count += 1
-            result.append("---")
-            for j in range(start, end):
-                marker = ">" if j == m else " "
-                result.append(f"{marker} Line {j+1}: {lines[j].rstrip()}")
-            shown_until = end - 1
-        result.append(f"---\n({shown_count} match groups, {len(matches)} total matches)")
-        return "\n".join(result)
-
-    offset = int(args.get("offset", 1))
-    limit = int(args.get("limit", default_limit))
-    if offset < 1:
-        offset = 1
-    if offset > total_lines:
-        offset = total_lines
-    start = offset - 1
-    end = start + limit
-    sliced = lines[start:end]
-    result = "".join(sliced)
-    header = f"{label} ({total_lines} lines"
-    if len(sliced) < total_lines:
-        header += f", showing lines {offset}-{min(end, total_lines)}"
-    header += "):\n"
-    return header + result
-
-
-@register("read_cache")
-def _read_cache(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    if not filename:
-        return "Missing filename."
-    path = _resolve_cache_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        return f"Cached file '{filename}' not found."
-    return _read_text_file(path, f"cache/{filename}", args)
-
-
-@register("read_navigation")
-def _read_navigation(args, ctx=None):
-    name = args.get("name", "").strip()
-    filename = args.get("filename", "").strip()
-    if not name or not filename:
-        return "Missing name or filename."
-    path = _resolve_navigation_path(name, filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        return f"File '{filename}' not found in navigation session '{name}'."
-    label = f"navigations/{name}/{filename}"
-    try:
-        size = os.path.getsize(path)
-    except OSError as e:
-        return f"Error reading {label}: {e}"
-    if size == 0:
-        return f"{label} (0 bytes — empty file)"
-    # Binary bodies (images, fonts, archives, wasm...) are not text: report
-    # them instead of spending context on mojibake.
-    try:
-        with open(path, "rb") as f:
-            head = f.read(4096)
-    except OSError as e:
-        return f"Error reading {label}: {e}"
-    if b"\x00" in head:
-        return (f"{label} is binary ({size} bytes) and cannot be read as text. "
-                "Its size, MIME type and file name are recorded in the sibling "
-                "request/response.json.")
-    if args.get("regex"):
-        if size > _NAV_MAX_REGEX_FILE:
-            return (f"{label} is {size / (1024 * 1024):.1f} MB — too large for a "
-                    "regex scan. Use offset/limit to page through it.")
-        return _read_text_file(path, label, args)
-    if size > _NAV_LARGE_FILE:
-        return _read_text_window(path, label, args)
-    return _read_text_file(path, label, args)
 
 
 @register("delete_file")
@@ -3553,9 +3336,9 @@ def _poc_write(args, ctx=None):
         status = _poc_read_status(path, ctx)
         if status == "stale":
             return (f"POC '{filename}' changed since you read it. Read it "
-                    f"again with poc_read before overwriting it.")
+                    f"again with read before overwriting it.")
         if status != "ok":
-            return (f"POC '{filename}' already exists. Read it with poc_read "
+            return (f"POC '{filename}' already exists. Read it with read "
                     f"before overwriting it.")
     try:
         with open(path, "w", newline="") as f:
@@ -3565,31 +3348,6 @@ def _poc_write(args, ctx=None):
     _poc_mark_read(path, ctx)
     return "Wrote file successfully." + _poc_diagnostics(content, filename)
 
-
-@register("poc_read")
-def _poc_read(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    if not filename:
-        return "Missing filename."
-    path = _resolve_poc_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        return f"POC '{filename}' not found."
-    try:
-        content, _ending = _read_text_raw(path)
-    except (PermissionError, OSError, UnicodeDecodeError) as e:
-        return f"Error reading {filename}: {e}"
-    try:
-        offset = int(args.get("offset", 1))
-        limit = int(args.get("limit", 2000))
-    except (TypeError, ValueError):
-        return "offset and limit must be integers."
-    result, ok = _numbered_read(
-        content, f"POC '{filename}'", filename, offset, limit, "poc_read")
-    if ok:
-        _poc_mark_read(path, ctx)
-    return result
 
 
 @register("poc_edit")
@@ -3623,9 +3381,9 @@ def _poc_edit(args, ctx=None):
     status = _poc_read_status(path, ctx)
     if status == "stale":
         return (f"POC '{filename}' changed since you read it. Read it again "
-                f"with poc_read before editing it.")
+                f"with read before editing it.")
     if status != "ok":
-        return (f"POC '{filename}' exists. Read it with poc_read before "
+        return (f"POC '{filename}' exists. Read it with read before "
                 f"editing it.")
     try:
         content, ending = _read_text_raw(path)
@@ -3640,7 +3398,7 @@ def _poc_edit(args, ctx=None):
         if occurrences == 0:
             return ("Could not find old_string in the file. It must match "
                     "exactly, including whitespace and indentation. "
-                    "poc_read prefixes lines with their number; do not "
+                    "read prefixes lines with their number; do not "
                     "include the 'N: ' prefix in old_string.")
         if occurrences > 1 and not replace_all:
             return (f"Found {occurrences} exact matches for old_string. "
@@ -3746,10 +3504,10 @@ def _report_write(args, ctx=None):
         status = _report_read_status(path, ctx)
         if status == "stale":
             return (f"Report '{filename}' changed since you read it. Read it "
-                    f"again with report_read before overwriting it.")
+                    f"again with read before overwriting it.")
         if status != "ok":
             return (f"Report '{filename}' already exists. Read it with "
-                    f"report_read before overwriting it.")
+                    f"read before overwriting it.")
     try:
         with open(path, "w", newline="") as f:
             f.write(content)
@@ -3758,97 +3516,6 @@ def _report_write(args, ctx=None):
     _report_mark_read(path, ctx)
     return "Wrote file successfully."
 
-
-@register("report_read")
-def _report_read(args, ctx=None):
-    filename = args.get("filename", "").strip()
-    if not filename:
-        return "Missing filename."
-    path = _resolve_report_path(filename)
-    if not path:
-        return f"Invalid filename: {filename}"
-    if not os.path.isfile(path):
-        return f"Report '{filename}' not found."
-    try:
-        content, _ending = _read_text_raw(path)
-    except (PermissionError, OSError, UnicodeDecodeError) as e:
-        return f"Error reading {filename}: {e}"
-    label = f"Report '{filename}'"
-    try:
-        offset = int(args.get("offset", 1))
-        limit = int(args.get("limit", 2000))
-    except (TypeError, ValueError):
-        return "offset and limit must be integers."
-    regex = args.get("regex", "").strip()
-    if not regex:
-        result, ok = _numbered_read(
-            content, label, filename, offset, limit, "report_read")
-        if ok:
-            _report_mark_read(path, ctx)
-        return result
-
-    import re
-    try:
-        pattern = re.compile(regex, re.IGNORECASE)
-    except re.error as e:
-        return f"Invalid regex: {e}"
-    try:
-        ctx_before = max(0, int(args.get("context_before", 2)))
-        ctx_after = max(0, int(args.get("context_after", 10)))
-    except (TypeError, ValueError):
-        return "context_before and context_after must be integers."
-    lines = content.splitlines()
-    total = len(lines)
-    matches = [i for i, line in enumerate(lines) if pattern.search(line)]
-    if not matches:
-        _report_mark_read(path, ctx)
-        return f"{label} ({total} lines, 0 matches for {regex!r})"
-    header = f"{label} ({total} lines, {len(matches)} matches for {regex!r}):"
-    parts = [header]
-    used = len(header.encode("utf-8")) + 1
-    shown_until = -1
-    shown_groups = 0
-    last_line = 0
-    truncated = False
-    for m in matches:
-        start = max(0, m - ctx_before)
-        end = min(total, m + ctx_after + 1)
-        if start <= shown_until:
-            start = shown_until + 1
-        if start >= end:
-            continue
-        group = ["---"]
-        gused = 4
-        for j in range(start, end):
-            line = lines[j]
-            if len(line) > _MAX_READ_LINE:
-                line = line[:_MAX_READ_LINE] + " ... (line truncated)"
-            suffix = "  [match]" if j == m else ""
-            row = f"{j + 1}: {line}{suffix}"
-            row_bytes = len(row.encode("utf-8")) + 1
-            if used + gused + row_bytes > _MAX_READ_BYTES:
-                truncated = True
-                break
-            group.append(row)
-            gused += row_bytes
-            last_line = j + 1
-        if truncated:
-            break
-        parts.extend(group)
-        used += gused
-        shown_groups += 1
-        shown_until = end - 1
-    if truncated:
-        around = max(1, last_line)
-        parts.append(
-            f"... Output truncated. Narrow the regex/context or use "
-            f"report_read(filename={filename!r}, offset={around}) without "
-            f"regex to read around line {around}.")
-    else:
-        parts.append(
-            f"---\n({shown_groups} match groups, {len(matches)} total matches)")
-    _report_mark_read(path, ctx)
-    return "\n".join(parts)
 
 
 @register("report_edit")
@@ -3881,9 +3548,9 @@ def _report_edit(args, ctx=None):
     status = _report_read_status(path, ctx)
     if status == "stale":
         return (f"Report '{filename}' changed since you read it. Read it again "
-                f"with report_read before editing it.")
+                f"with read before editing it.")
     if status != "ok":
-        return (f"Report '{filename}' exists. Read it with report_read before "
+        return (f"Report '{filename}' exists. Read it with read before "
                 f"editing it.")
     try:
         content, ending = _read_text_raw(path)
@@ -3898,7 +3565,7 @@ def _report_edit(args, ctx=None):
         if occurrences == 0:
             return ("Could not find old_string in the file. It must match "
                     "exactly, including whitespace and indentation. "
-                    "report_read prefixes lines with their number; do not "
+                    "read prefixes lines with their number; do not "
                     "include the 'N: ' prefix in old_string.")
         if occurrences > 1 and not replace_all:
             return (f"Found {occurrences} exact matches for old_string. "

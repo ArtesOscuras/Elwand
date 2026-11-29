@@ -260,9 +260,12 @@ def _list_cache_files(messages):
         content = _msg_attr(m, "content") or ""
         if not isinstance(content, str):
             continue
-        if tc_id and "read_cache" in content:
+        if tc_id and ("read_cache" in content or '"cache/' in content
+                      or "cache/" in content):
             import re
-            match = re.search(r'read_cache\("([^"]+)"\)', content)
+            match = (re.search(r'read_cache\("([^"]+)"\)', content)
+                     or re.search(r'read\(path="cache/([^"]+)"', content)
+                     or re.search(r"read\(path='cache/([^']+)'", content))
             if match:
                 fname = match.group(1)
                 if fname not in cache_map:

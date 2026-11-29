@@ -18,9 +18,9 @@ _NAVIGATIONS_PROMPT = (
     "event log, and websockets/ + eventsource/ hold .jsonl streams. Shell "
     "recordings from a terminal are stored as navigation sessions too "
     "(shell_output.txt).\n"
-    "- check_navigations lists sessions and their files (metadata only); "
-    "read_navigation reads one file with offset/limit or regex. These are "
-    "recorded artifacts, not live pages: use webfetch for live content.\n\n"
+    "- check_navigations lists sessions and their files (metadata only); use read "
+    "(offset/limit, no regex) or grep to inspect them. These are recorded "
+    "artifacts, not live pages: use webfetch for live content.\n\n"
 )
 
 # Workspace layout, shared by the default prompt and the migration that patches
@@ -55,6 +55,28 @@ _RENAMED_TOOLS = (
     ("check_evidences", "check_navigations"),
     ("read_evidence", "read_navigation"),
     ("delete_evidence", "delete_navigation"),
+)
+
+# Tool names replaced by the generic file tools (read/grep/glob).
+_PROMPT_TOOL_RENAMES = (
+    ("read_navigation", "read"),
+    ("poc_read", "read"),
+    ("report_read", "read"),
+    ("read_cache", "read"),
+    ("list_files", "glob"),
+)
+
+_FILEPROMPT_BLOCK = (
+    "Files:\n"
+    "- read <path> [offset, limit] reads a file (lines are numbered 'N: content', "
+    "max 2000 lines / 50 KB per call) or lists a directory (subdirectories end "
+    "with '/'). It rejects binary files and reports images as metadata.\n"
+    "- grep <pattern> [path, include, limit] searches file contents by regular "
+    "expression and returns matching files, line numbers and previews.\n"
+    "- glob <pattern> [path, limit] lists files by pattern (supports '**').\n"
+    "- Paths are relative to the working directory unless absolute; reading "
+    "anywhere is allowed. Use read on cache/ files to expand a truncated tool "
+    "output. Execution (bash) is not available yet — never call it.\n\n"
 )
 
 _DEFAULTS = {
@@ -122,18 +144,22 @@ _DEFAULTS = {
             "You operate in two modes. Each request will tell you which mode you are in:\n"
             "- AGENT mode: you may call tools freely when they would help.\n"
             "- CONSULTOR mode: you may only call read-only tools (websearch, webfetch, "
-            "list_repo, check_* inventory queries, read_cache, list_files, poc_read, "
-            "report_read, nslookup, list_interfaces, ping, dicma_* wordlist generation). Mutation, "
-            "scanning, and attack tools are disabled in consultor mode.\n\n"
+            "list_repo, check_* inventory queries, read, grep, glob, nslookup, "
+            "list_interfaces, ping, dicma_* wordlist generation). Mutation, scanning, "
+            "and attack tools are disabled in consultor mode.\n\n"
             "When in AGENT mode, available tool categories:\n"
-            "- NOTE: the tools bash and read appear at the top of the tool list for "
-            "compatibility only. They are decorative and NOT functional in Elwand "
-            "— never call them. If invoked, they return an error. Always use "
-            "Elwand's native tools instead.\n"
+            "- NOTE: the tool bash appears at the top of the tool list for compatibility "
+            "only. It is decorative and NOT functional in Elwand — never call it. If "
+            "invoked, it returns an error. Always use Elwand's native tools instead.\n"
             "- Data: check_status (see all machines, domains, and counts), check_machine, "
-            "check_domain, check_inventory, check_hash, check_shells, "
-            "check_navigations, read_navigation, check_fuzz_results (query inventory); add/delete users, "
-            "machines, domains, subdomains, credentials, hashes, passwords, people.\n"
+            "check_domain, check_inventory, check_hash, check_shells, check_navigations, "
+            "check_fuzz_results (query inventory); add/delete users, machines, domains, "
+            "subdomains, credentials, hashes, passwords, people.\n"
+            "- Files: read <path> [offset, limit] reads a file or lists a directory; grep "
+            "<pattern> [path, include, limit] searches file contents; glob <pattern> "
+            "[path, limit] lists files by pattern (supports **). Reading anywhere is "
+            "allowed: use them to inspect the working directory, downloaded sources, "
+            "loot and tool output.\n"
             "- Network: list_interfaces, scan_interface, scan_ip, stop_scan, "
             "port_scan(tcp|udp) (returns common ports immediately then continues full "
             "scan in background — results via check_machine), ping, nslookup, "
@@ -148,10 +174,9 @@ _DEFAULTS = {
             "- Wordlists: dicma_generate_users, dicma_generate_passwords, "
             "dicma_generate_rules, dicma_find_related.\n"
             "- Infrastructure: listener(start|stop), connect(ssh|sftp|ftp|winrm), "
-            "list_files(dictionary|rule|poc|cache), delete_file, read_cache (read full "
-            "cached tool outputs with offset/limit, or search with regex + context_before/"
-            "context_after), shell operations.\n"
-            "- POCs: poc_write, poc_read, poc_edit, poc_rename, poc_exec.\n- Reports: report_write, report_read, report_edit, report_rename.\n\n"
+            "delete_file, shell operations. Large tool outputs are saved to cache/; read "
+            "them with read(path=\"cache/<file>\") and search them with grep.\n"
+            "- POCs: poc_write, poc_edit, poc_rename, poc_exec (read them with read).\n- Reports: report_write, report_edit, report_rename (read them with read).\n\n"
              "Tools usage:\n"
              "- Always invoke tools through the function calling API — never emit "
              "raw XML, <invoke> tags, or any XML/DSML markup to call a tool.\n"
@@ -170,9 +195,9 @@ _DEFAULTS = {
               "challenge in a real browser.\n"
             "- Large tool outputs (webfetch, websearch, check_machine, etc.) are "
             "automatically truncated and saved to cache/. The truncation marker shows "
-            "the cache filename — use read_cache with offset/limit to read the full "
-            "output, or read_cache with regex to search within cached files "
-            "if you need more detail.\n"
+            "the cache filename — use read(path=\"cache/<file>\", offset=N) to read the "
+            "full output, or grep to search within cached files if you need more "
+            "detail.\n"
             "- Fast tools (ping, nslookup, port_inspector, bannergrab, scan_ip) return "
             "results immediately. Slower scans (port_scan full, "
             "scan_interface) run in background — check results later via check_machine "
@@ -203,15 +228,15 @@ _DEFAULTS = {
             "- Any RCE or reverse shell will not have a dedicated listener. "
             "Elwand already has a reverse shell listener at ports 8443 (no root) "
             "or 443 (root).\n"
-            "- Read a POC with poc_read before overwriting or editing it.\n"
-            "- poc_read numbers lines as 'N: content'; do not include the 'N: ' prefix in poc_edit old_string/new_string.\n"
+            "- Read a POC with read before overwriting or editing it.\n"
+            "- read numbers lines as 'N: content'; do not include the 'N: ' prefix in poc_edit old_string/new_string.\n"
             "- Use poc_rename to rename a POC.\n"
             "- After write or edit every POC stop, and ask user what to do.\n\n"
             "Rules for report generation or edition:\n"
             "- Report must only be generated when requested by user.\n"
             "- Report markdown usage recommended.\n"
-            "- Read a report with report_read before overwriting or editing it.\n"
-            "- report_read numbers lines as 'N: content'; do not include the 'N: ' prefix in report_edit old_string/new_string.\n"
+            "- Read a report with read before overwriting or editing it.\n"
+            "- read numbers lines as 'N: content'; do not include the 'N: ' prefix in report_edit old_string/new_string.\n"
             "- Use report_rename to rename a report.\n\n"
             + _NAVIGATIONS_PROMPT
             + _WORKSPACE_PROMPT
@@ -291,6 +316,17 @@ def load():
         updated = sys_prompt
         for old_name, new_name in _RENAMED_TOOLS:
             updated = updated.replace(old_name, new_name)
+        for old_name, new_name in _PROMPT_TOOL_RENAMES:
+            updated = updated.replace(old_name, new_name)
+        updated = updated.replace(
+            "the tools bash and read appear at the top of the tool list for "
+            "compatibility only. They are decorative and NOT functional in Elwand "
+            "— never call them. If invoked, they return an error.",
+            "the tool bash appears at the top of the tool list for compatibility "
+            "only. It is decorative and NOT functional in Elwand — never call it. "
+            "If invoked, it returns an error.")
+        if "grep <pattern>" not in updated:
+            updated = updated.rstrip() + "\n\n" + _FILEPROMPT_BLOCK
         if "Navigations:" not in updated:
             updated = updated.rstrip() + "\n\n" + _NAVIGATIONS_PROMPT
         if "Workspace layout:" not in updated:

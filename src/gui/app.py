@@ -5182,13 +5182,15 @@ class App(tk.Tk):
                 return f"fetched {len(result)} chars"
             if name == "websearch":
                 return f"searched ({len(result)} chars)"
-            if name == "read_cache":
+            if name == "read":
                 return f"read {len(result.split(chr(10)))} lines"
-            if name in ("poc_exec", "poc_read", "poc_write", "poc_edit",
-                        "poc_rename"):
+            if name == "grep":
+                return _one(result.split("\n", 1)[0])
+            if name == "glob":
+                return f"{len(result.splitlines())} paths"
+            if name in ("poc_exec", "poc_write", "poc_edit", "poc_rename"):
                 return f"poc {len(result)} chars"
-            if name in ("report_read", "report_write", "report_edit",
-                        "report_rename"):
+            if name in ("report_write", "report_edit", "report_rename"):
                 return f"report {len(result)} chars"
             if name == "port_inspector":
                 return "inventoried"
