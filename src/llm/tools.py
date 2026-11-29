@@ -2364,6 +2364,73 @@ def _http_indicates_exists(status):
     return status in (401, 403, 405)
 
 
+def _should_save_directory(url, status, headers=None, method="GET",
+                           session=None):
+    """Decide whether a webfetch URL should be stored as a directory.
+
+    A status that looks like "exists" is not enough: a WAF (e.g. Akamai
+    "Access Denied"), a catch-all or a soft-404 can return the same status
+    for a nonexistent path. Measure the status of a random sibling path
+    *right now* and only save when it differs from the fetched path's status.
+    The canary reuses the main request's cookies/session and never solves a
+    challenge (the caller handles a challenged main fetch separately).
+    No cache: fuzzing can temporarily alter statuses, so the baseline must be
+    measured at the moment of each save decision.
+    """
+    method = str(method or "GET").upper()
+    if method not in ("GET", "HEAD"):
+        return False
+    if not _http_indicates_exists(status):
+        return False
+    try:
+        import posixpath
+        import secrets
+        import time as _time
+        from urllib.parse import urlparse, urlunparse
+        from src.llm.web import DEFAULT_TIMEOUT, fetch_raw
+
+        raw_url = url if "://" in url else "https://" + url
+        parsed = urlparse(raw_url)
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        parent = posixpath.dirname(parsed.path or "/")
+        if not parent.startswith("/"):
+            parent = "/" + parent
+        leaf = f"{secrets.token_hex(8)}-nonexistent-{int(_time.time())}"
+        canary_path = (f"{parent.rstrip('/')}/{leaf}"
+                       if parent != "/" else f"/{leaf}")
+        canary_url = urlunparse(
+            (parsed.scheme, parsed.netloc, canary_path, "", "", ""))
+        canary_status, _h, _b, _ct = fetch_raw(
+            canary_url, timeout=DEFAULT_TIMEOUT, method=method,
+            headers=headers, antibot=False, session=session)
+        if canary_status is None:
+            return False
+        return int(status) != int(canary_status)
+    except Exception:
+        # If the baseline cannot be measured, do not store a possibly
+        # nonexistent directory.
+        return False
+
+
+def _save_webfetch_directory(url):
+    """Persist a fetched URL path in the machine/domain directory table."""
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        host = parsed.hostname
+        path = parsed.path or "/"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        from src.machines import store, machine_db, domain_db
+        machine = store.get(host) if _is_ip_host(host) else None
+        if machine:
+            machine_db.save_directory(machine.id, path, port, parsed.scheme)
+        elif domain_db.exists(host):
+            domain_db.save_directory(host, path, port, parsed.scheme)
+    except Exception:
+        pass
+
+
 @register("webfetch")
 def _webfetch(args, ctx=None):
     from src.llm.web import fetch_url, fetch_raw
@@ -2382,7 +2449,10 @@ def _webfetch(args, ctx=None):
 
     if fmt == "raw":
         try:
-            status, resp_headers, resp_body, ct = fetch_raw(url, method=method, body=body, content_type=content_type, headers=headers, antibot=antibot)
+            (status, resp_headers, resp_body, ct, session,
+             challenged) = fetch_raw(
+                url, method=method, body=body, content_type=content_type,
+                headers=headers, antibot=antibot, with_meta=True)
         except Exception as e:
             return f"Error fetching URL: {e}"
         lines = [f"HTTP {status}"]
@@ -2407,23 +2477,14 @@ def _webfetch(args, ctx=None):
         lines.append(preview)
         lines.append(f"\n... output truncated ({len(body_lines)} lines, {byte_len} bytes). To read the rest: read_cache(\"{filename}\")")
         result = "\n".join(lines)
-        if _http_indicates_exists(status):
-            try:
-                parsed = urlparse(url)
-                host = parsed.hostname
-                path = parsed.path or "/"
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                from src.machines import store, machine_db, domain_db
-                machine = store.get(host) if _is_ip_host(host) else None
-                if machine:
-                    machine_db.save_directory(machine.id, path, port, parsed.scheme)
-                elif domain_db.exists(host):
-                    domain_db.save_directory(host, path, port, parsed.scheme)
-            except Exception:
-                pass
+        if challenged or _should_save_directory(
+                url, status, headers=headers, method=method,
+                session=session):
+            _save_webfetch_directory(url)
         return result
 
-    status, result = fetch_url(
+    (status, result, _resp_headers, session,
+     challenged) = fetch_url(
         url,
         format=fmt,
         offset=int(args.get("offset", 1)),
@@ -2433,22 +2494,11 @@ def _webfetch(args, ctx=None):
         content_type=content_type,
         headers=headers,
         antibot=antibot,
-        with_status=True,
+        with_meta=True,
     )
-    if _http_indicates_exists(status):
-        try:
-            parsed = urlparse(url)
-            host = parsed.hostname
-            path = parsed.path or "/"
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            from src.machines import store, machine_db, domain_db
-            machine = store.get(host) if _is_ip_host(host) else None
-            if machine:
-                machine_db.save_directory(machine.id, path, port, parsed.scheme)
-            elif domain_db.exists(host):
-                domain_db.save_directory(host, path, port, parsed.scheme)
-        except Exception:
-            pass
+    if challenged or _should_save_directory(
+            url, status, headers=headers, method=method, session=session):
+        _save_webfetch_directory(url)
     return result
 
 
