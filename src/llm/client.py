@@ -6,6 +6,7 @@ import time as _time
 import types as _types
 from openai import OpenAI, RateLimitError, Omit
 
+from src.llm import env as _env
 from src.llm import op_big_pickle
 
 _XML_TOOL_PATTERN = _re.compile(r'<[^>]*DSML', _re.IGNORECASE)
@@ -422,21 +423,22 @@ class LLMClient:
     def _messages(self, messages):
         result = []
         system_prompt = self._system_prompt
-        if self._provider_id == op_big_pickle.PROVIDER_ID:
-            system_prompt = op_big_pickle.apply_env(system_prompt)
+
+        # Ignore Elwand's own system messages (state snapshot, progress block,
+        # compaction summary) when deciding whether the caller supplied a
+        # system prompt; only a real caller prompt (compaction) suppresses the
+        # environment block and the skills.
+        def _caller_system(msg):
+            return (_msg_attr(msg, "role") == "system"
+                    and not (_msg_attr(msg, "_is_context")
+                             or _msg_attr(msg, "_is_progress")
+                             or _msg_attr(msg, "_is_compaction")))
+
+        caller_supplied = any(_caller_system(m) for m in messages)
         skills_block = ""
         try:
-            # Ignore Elwand's own system messages (state snapshot, progress
-            # block, compaction summary) when deciding whether the caller
-            # supplied a system prompt; only a real caller prompt (compaction)
-            # should suppress the skills block.
-            def _caller_system(msg):
-                return (_msg_attr(msg, "role") == "system"
-                        and not (_msg_attr(msg, "_is_context")
-                                 or _msg_attr(msg, "_is_progress")
-                                 or _msg_attr(msg, "_is_compaction")))
             if (self._purpose in ("agent", "consultor")
-                    and not any(_caller_system(m) for m in messages)):
+                    and not caller_supplied):
                 from src.llm import skills as _skills
                 skills_block = _skills.render_prompt()
         except Exception:
@@ -444,6 +446,19 @@ class LLMClient:
         if skills_block:
             system_prompt = ((system_prompt or "").rstrip()
                              + "\n\n" + skills_block).strip()
+        # The environment block goes last: the base prompt + skills stay a
+        # stable cacheable prefix and the (dynamic) workspace listing is the
+        # only part that changes between turns.
+        if self._provider_id == op_big_pickle.PROVIDER_ID:
+            # The free tier rejects requests without the OpenCode <env> block.
+            # Compaction calls already carry a summary; skip the file listing
+            # there to keep the context budget.
+            system_prompt = _env.apply_env(
+                system_prompt, include_git=True,
+                with_files=not caller_supplied)
+        elif (self._purpose in ("agent", "consultor")
+              and not caller_supplied):
+            system_prompt = _env.apply_env(system_prompt, include_git=False)
         if system_prompt:
             result.append(
                 {"role": "system", "content": system_prompt})

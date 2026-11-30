@@ -16,12 +16,11 @@ load time (the native wheel is only needed when the provider is actually
 used).
 """
 
-import datetime
-import os
 import secrets
-import sys
 import threading
 import time
+
+from src.llm import env as _env
 
 PROVIDER_ID = "op-big-pickle"
 MODEL = "big-pickle"
@@ -131,61 +130,25 @@ def is_valid_session_id(session_id):
 
 def _working_directory():
     """The session working directory (falls back to the process cwd)."""
-    try:
-        from src.elwand_paths import workingdirectory
-        return str(workingdirectory())
-    except Exception:
-        try:
-            return os.getcwd()
-        except OSError:
-            return os.sep
+    return _env.working_directory()
 
 
 def env_block():
     """Return the ``<env>`` block the server expects in the system prompt."""
-    cwd = _working_directory()
-    root = cwd
-    git = "no"
-    probe = cwd
-    while True:
-        try:
-            if os.path.isdir(os.path.join(probe, ".git")):
-                git = "yes"
-                break
-        except OSError:
-            break
-        parent = os.path.dirname(probe)
-        if parent == probe:
-            break
-        probe = parent
-    platform = {
-        "darwin": "darwin",
-        "linux": "linux",
-        "win32": "win32",
-    }.get(sys.platform, sys.platform)
-    date = datetime.datetime.now().strftime("%a %b %d %Y")
-    return (
-        "<env>\n"
-        f"  Working directory: {cwd}\n"
-        f"  Workspace root folder: {root}\n"
-        f"  Is directory a git repo: {git}\n"
-        f"  Platform: {platform}\n"
-        f"  Today's date: {date}\n"
-        "</env>"
-    )
+    return _env.env_block(include_git=True)
 
 
 def apply_env(system_prompt):
     """Append the ``<env>`` block to a system prompt."""
-    block = env_block()
-    if system_prompt:
-        return system_prompt.rstrip() + "\n\n" + block
-    return block
+    return _env.apply_env(system_prompt, include_git=True)
 
 
 def with_env(messages):
-    """Add the ``<env>`` block to a verbatim message list."""
-    block = env_block()
+    """Add the ``<env>`` block to a verbatim message list.
+
+    Raw calls (DICMA) keep the minimal OpenCode block: no workspace listing.
+    """
+    block = _env.env_block(include_git=True, with_files=False)
     result = list(messages)
     for index, message in enumerate(result):
         if isinstance(message, dict) and message.get("role") == "system":
