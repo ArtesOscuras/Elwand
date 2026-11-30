@@ -426,9 +426,17 @@ class LLMClient:
             system_prompt = op_big_pickle.apply_env(system_prompt)
         skills_block = ""
         try:
+            # Ignore Elwand's own system messages (state snapshot, progress
+            # block, compaction summary) when deciding whether the caller
+            # supplied a system prompt; only a real caller prompt (compaction)
+            # should suppress the skills block.
+            def _caller_system(msg):
+                return (_msg_attr(msg, "role") == "system"
+                        and not (_msg_attr(msg, "_is_context")
+                                 or _msg_attr(msg, "_is_progress")
+                                 or _msg_attr(msg, "_is_compaction")))
             if (self._purpose in ("agent", "consultor")
-                    and not any(_msg_attr(m, "role") == "system"
-                                for m in messages)):
+                    and not any(_caller_system(m) for m in messages)):
                 from src.llm import skills as _skills
                 skills_block = _skills.render_prompt()
         except Exception:
@@ -446,10 +454,11 @@ class LLMClient:
                 "[MODE: CONSULTOR] You may use only read-only tools for research and "
                 "inspection: check_status, check_machine, check_domain, check_inventory, "
                 "check_hash, check_shells, check_navigations, check_fuzz_results, webfetch, "
-                "websearch, list_repo, read, grep, glob, nslookup, "
+                "websearch, list_repo, read, grep, glob, progress_append "
+                "(append-only to reports/progress.md), nslookup, "
                 "list_interfaces, ping, dicma_generate_users, dicma_find_related, "
-                "dicma_generate_passwords, dicma_generate_rules. All mutation, scanning, "
-                "and attack tools are disabled — do NOT attempt to call them."
+                "dicma_generate_passwords, dicma_generate_rules. All other mutation, "
+                "scanning, and attack tools are disabled — do NOT attempt to call them."
             )})
         result.extend(messages)
         return result

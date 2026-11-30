@@ -669,11 +669,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "browser",
-            "description": "Drive a real Chromium browser (CDP) for JS-heavy sites, logins and multi-step flows. Open/goto a page, then run 'snapshot' to get a compact map of the page with element refs (e1, e2...), and interact by ref: click, fill, select, press. Use 'content' to read page text, 'find' to locate elements in a large page, 'eval' for custom JS, 'tabs' for tabs and 'screenshot' for an image. 'preload' installs an API collector (fetch/XHR/WS) before the page code runs and reloads; 'api_log' returns the captured calls. The browser is persistent (cookies/logins survive between turns) and requests are recorded in the inventory. Prefer webfetch for simple HTTP reads.",
+            "description": "Drive a real Chromium browser (CDP) for JS-heavy sites, logins and multi-step flows. Open/goto a page, then run 'snapshot' to get a compact map of the page with element refs (e1, e2...), and interact by ref: click, fill, select, press. Use 'content' to read page text, 'find' to locate elements in a large page, 'eval' for custom JS, 'tabs' for tabs and 'screenshot' for an image. 'preload' installs an API collector (fetch/XHR/WS) before the page code runs and reloads; 'api_log' returns the captured calls. 'cookies' exports the browser session (including HttpOnly) as a ready Cookie header, or sets/deletes/clears cookies with full attributes. The browser is persistent (cookies/logins survive between turns) and requests are recorded in the inventory. Prefer webfetch for simple HTTP reads.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["open", "goto", "snapshot", "find", "content", "click", "fill", "type", "press", "select", "hover", "scroll", "back", "forward", "reload", "tabs", "eval", "preload", "api_log", "screenshot", "status", "close"], "description": "Action to perform."},
+                    "action": {"type": "string", "enum": ["open", "goto", "snapshot", "find", "content", "click", "fill", "type", "press", "select", "hover", "scroll", "back", "forward", "reload", "tabs", "eval", "preload", "api_log", "cookies", "screenshot", "status", "close"], "description": "Action to perform."},
                     "url": {"type": "string", "description": "URL for open/goto."},
                     "ref": {"type": "string", "description": "Element ref from snapshot (e.g. e12) for click/fill/select/hover."},
                     "selector": {"type": "string", "description": "CSS selector fallback when no ref is available (click/fill/select/hover)."},
@@ -686,6 +686,10 @@ TOOLS = [
                     "index": {"type": "integer", "description": "Tab index for tabs select/close (default 0)."},
                     "path": {"type": "string", "description": "Screenshot path (default cache/browser_<ts>.png)."},
                     "scroll": {"type": "integer", "description": "Pixels to scroll (default 600)."},
+                    "cookie_action": {"type": "string", "enum": ["get", "set", "delete", "clear"], "description": "Cookies sub-action (default get)."},
+                    "cookies": {"type": "array", "description": "Cookies for set/delete: objects with name, value, domain, path, secure, httpOnly, sameSite (Strict|Lax|None), expires (Unix timestamp), url; or plain names for delete.", "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}, "domain": {"type": "string"}, "path": {"type": "string"}, "secure": {"type": "boolean"}, "httpOnly": {"type": "boolean"}, "sameSite": {"type": "string"}, "expires": {"type": "number"}, "url": {"type": "string"}}, "required": ["name"]}},
+                    "domain": {"type": "string", "description": "Cookie domain filter for cookies get/delete/clear (default: current page host)."},
+                    "all": {"type": "boolean", "description": "cookies get: include every domain; cookies clear: wipe all browser cookies."},
                 },
                 "required": ["action"],
             },
@@ -2897,11 +2901,33 @@ def _save_webfetch_directory(url, status=None, method="GET", source="webfetch"):
         return None
 
 
+# Public reader proxies used for OSINT only. Their host is never registered as
+# an Elwand target (the content belongs to the embedded URL, not the proxy).
+_READER_PROXY_HOSTS = ("r.jina.ai",)
+
+
+def _is_reader_proxy(url):
+    try:
+        from urllib.parse import urlparse
+        raw = url if "://" in url else "http://" + url
+        host = (urlparse(raw).hostname or "").lower()
+        return any(host == h or host.endswith("." + h)
+                   for h in _READER_PROXY_HOSTS)
+    except Exception:
+        return False
+
+
 def _record_webfetch_result(url, final_url, status, method,
                             headers=None, session=None, challenged=False,
                             source="webfetch"):
     """Touch both hosts and store the paths when they exist."""
     final_url = final_url or url
+    if _is_reader_proxy(final_url) or _is_reader_proxy(url):
+        # Never register the reader proxy itself. If the proxy was only the
+        # final redirect target, keep the host the user actually requested.
+        if not _is_reader_proxy(url):
+            _touch_webfetch_host(url, source)
+        return None
     _touch_webfetch_host(final_url, source)
     try:
         from urllib.parse import urlparse
@@ -3043,6 +3069,11 @@ def _browser(args, ctx=None):
             return engine.preload(args.get("js") or None)
         if action == "api_log":
             return engine.api_log()
+        if action == "cookies":
+            return engine.cookies(args.get("cookie_action") or "get",
+                                  domain=args.get("domain"),
+                                  all_cookies=bool(args.get("all")),
+                                  cookies=args.get("cookies"))
         if action == "screenshot":
             return engine.screenshot(args.get("path") or None)
         if action == "status":
@@ -3354,6 +3385,10 @@ def _fuzz_start(args, ctx=None):
         scheme = "http"
     if not method or not target or not wordlist:
         return "Missing method, target, or wordlist."
+    from src.tools.fuzz import FuzzEngine
+    if FuzzEngine.active_count() > 0:
+        return ("A fuzz scan is already running. Wait for it to finish "
+                "(check_fuzz_results) before starting another.")
     from src.elwand_paths import resolve_lst
     wl_path = resolve_lst(wordlist)
     if not wl_path:
@@ -3432,7 +3467,6 @@ def _fuzz_start(args, ctx=None):
             domain_db.save_subdomain(target, f"{word}.{target}", "vhost")
         else:
             domain_db.save_subdomain(target, f"{word}.{target}", "dns")
-    from src.tools.fuzz import FuzzEngine
     engine = FuzzEngine(
         target=target,
         wordlist_path=wl_path,

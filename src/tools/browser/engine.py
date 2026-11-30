@@ -799,6 +799,196 @@ class BrowserEngine:
             text = text[:14000] + "\n... (truncated)"
         return text
 
+    # ─── cookies ────────────────────────────────────────────
+
+    def _cookie_host(self, domain=None):
+        if domain:
+            return str(domain).strip().lstrip(".").lower()
+        try:
+            from urllib.parse import urlsplit
+            return (urlsplit(self._url()).hostname or "").lower()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _cookie_matches(host, cookie_domain):
+        d = (cookie_domain or "").lstrip(".").lower()
+        if not d:
+            return False
+        return host == d or host.endswith("." + d)
+
+    def _all_cookies(self):
+        res = self._call("Storage.getCookies", {})
+        items = (res or {}).get("cookies")
+        if items is None:
+            res = self._call("Network.getAllCookies", {})
+            items = (res or {}).get("cookies", [])
+        return items or []
+
+    def cookies(self, cookie_action="get", domain=None, all_cookies=False,
+                cookies=None):
+        """Get/set/delete/clear browser cookies (including HttpOnly)."""
+        action = (cookie_action or "get").lower()
+        if action == "get":
+            return self._cookies_get(domain, all_cookies)
+        if action == "set":
+            return self._cookies_set(cookies, domain)
+        if action == "delete":
+            return self._cookies_delete(cookies, domain, all_cookies)
+        if action == "clear":
+            return self._cookies_clear(domain, all_cookies)
+        raise ValueError("cookie_action must be get, set, delete or clear.")
+
+    def _cookies_get(self, domain, all_cookies):
+        self._ensure()
+        host = self._cookie_host(domain)
+        selected = []
+        for c in self._all_cookies():
+            if all_cookies or not host or self._cookie_matches(
+                    host, c.get("domain")):
+                selected.append(c)
+        if not selected:
+            where = "all domains" if all_cookies else (host or "the current page")
+            return f"No cookies for {where}."
+        lines = [f"Cookies ({len(selected)}):"]
+        for c in selected:
+            attrs = [f"domain={c.get('domain') or ''}",
+                     f"path={c.get('path') or '/'}"]
+            if c.get("secure"):
+                attrs.append("secure")
+            if c.get("httpOnly"):
+                attrs.append("httpOnly")
+            if c.get("sameSite"):
+                attrs.append(f"sameSite={c['sameSite']}")
+            expires = c.get("expires")
+            if isinstance(expires, (int, float)) and expires > 0:
+                attrs.append(f"expires={int(expires)}")
+            lines.append(f"  {c.get('name')}={c.get('value')}  "
+                         f"[{', '.join(attrs)}]")
+        header = "; ".join(f"{c.get('name')}={c.get('value')}"
+                           for c in selected)
+        if len(header) > 8000:
+            header = header[:8000] + "..."
+        lines.append("")
+        lines.append("Cookie header (pass as webfetch headers.Cookie):")
+        lines.append(header)
+        text = "\n".join(lines)
+        if len(text) > 12000:
+            text = text[:12000] + "\n... (truncated)"
+        return text
+
+    def _cookies_set(self, cookies, domain):
+        self._ensure()
+        if not isinstance(cookies, list) or not cookies:
+            raise ValueError("cookies must be a non-empty array of objects.")
+        page_url = self._url()
+        ok = []
+        failed = []
+        same_site = {"strict": "Strict", "lax": "Lax", "none": "None"}
+        for item in cookies:
+            if not isinstance(item, dict) or not item.get("name"):
+                failed.append("invalid entry (name required)")
+                continue
+            name = str(item["name"])
+            params = {"name": name, "value": str(item.get("value", ""))}
+            if item.get("url"):
+                params["url"] = str(item["url"])
+            elif item.get("domain"):
+                params["domain"] = str(item["domain"])
+                params["path"] = str(item.get("path") or "/")
+            elif page_url.startswith(("http://", "https://")):
+                params["url"] = page_url
+            else:
+                failed.append(f"{name}: no url/domain (open a page first)")
+                continue
+            if "secure" in item:
+                params["secure"] = bool(item["secure"])
+            if "httpOnly" in item:
+                params["httpOnly"] = bool(item["httpOnly"])
+            if item.get("sameSite"):
+                value = same_site.get(str(item["sameSite"]).strip().lower())
+                if value is None:
+                    failed.append(f"{name}: sameSite must be Strict, Lax or None")
+                    continue
+                params["sameSite"] = value
+            if item.get("expires") is not None:
+                try:
+                    params["expires"] = float(item["expires"])
+                except (TypeError, ValueError):
+                    failed.append(f"{name}: expires must be a Unix timestamp")
+                    continue
+            try:
+                res = self._call("Network.setCookie", params)
+                if res and res.get("success") is False:
+                    failed.append(f"{name}: rejected")
+                else:
+                    ok.append(name)
+            except Exception as e:
+                failed.append(f"{name}: {e}")
+        lines = []
+        if ok:
+            lines.append("Cookies set: " + ", ".join(ok))
+        if failed:
+            lines.append("Failed: " + "; ".join(failed))
+        lines.append("Reload the page if it was already loaded.")
+        return "\n".join(lines)
+
+    def _cookies_delete(self, cookies, domain, all_cookies):
+        self._ensure()
+        host = self._cookie_host(domain)
+        entries = []
+        names = []
+        if isinstance(cookies, list):
+            for item in cookies:
+                if isinstance(item, str):
+                    names.append(item)
+                elif isinstance(item, dict) and item.get("name"):
+                    entries.append(item)
+        targets = entries or [{"name": n} for n in names]
+        if not targets:
+            for c in self._all_cookies():
+                if all_cookies or (host and self._cookie_matches(
+                        host, c.get("domain"))):
+                    targets.append({"name": c.get("name"),
+                                    "domain": c.get("domain"),
+                                    "path": c.get("path")})
+        if not targets:
+            return "No matching cookies to delete."
+        deleted = []
+        failed = []
+        page_url = self._url()
+        for item in targets:
+            params = {"name": str(item.get("name") or "")}
+            if not params["name"]:
+                continue
+            if item.get("url"):
+                params["url"] = str(item["url"])
+            elif item.get("domain"):
+                params["domain"] = str(item["domain"])
+                if item.get("path"):
+                    params["path"] = str(item["path"])
+            elif page_url.startswith(("http://", "https://")):
+                params["url"] = page_url
+            try:
+                self._call("Network.deleteCookies", params)
+                deleted.append(params["name"])
+            except Exception as e:
+                failed.append(f"{params['name']}: {e}")
+        lines = []
+        if deleted:
+            lines.append("Cookies deleted: " + ", ".join(deleted))
+        if failed:
+            lines.append("Failed: " + "; ".join(failed))
+        return "\n".join(lines) or "No cookies deleted."
+
+    def _cookies_clear(self, domain, all_cookies):
+        self._ensure()
+        host = self._cookie_host(domain)
+        if all_cookies or not host:
+            self._call("Storage.clearCookies", {})
+            return "All browser cookies cleared."
+        return self._cookies_delete([], domain, False)
+
     # ─── tabs ────────────────────────────────────────────────
 
     def tabs(self, tab_action="list", index=0):

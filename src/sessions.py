@@ -27,8 +27,9 @@ _LOCK = threading.Lock()
 # The agent's working directory and the artifact folders created with it.
 WORKING_DIR = "workingdirectory"
 _WORKING_SUBDIRS = ("reports", "lst", "rules", "navigations", "pocs", "cache")
-# Living document seeded with every new session.
+# Living documents seeded with every new session.
 PROGRESS_FILE = "progress.md"
+FINDINGS_FILE = "findings.md"
 # Elwand-internal state, kept outside the working directory and created on demand.
 _INTERNAL_DIRS = ("databases", "credentials", "handshakes", "logs")
 # Old flat-layout artifact names mapped into the working directory.
@@ -141,6 +142,7 @@ def set_active(session_id):
     if not d.is_dir():
         raise ValueError(f"Session not found: {session_id}")
     _migrate_layout(d)
+    _seed_findings(d)
     paths.set_session_dir(d)
     _active_file().write_text(session_id)
     _touch(session_id)
@@ -162,6 +164,7 @@ def create(name=None, activate=True):
             "notes": "",
         })
         _seed_progress(d, sid, name, created)
+        _seed_findings(d)
     if activate:
         set_active(sid)
     return sid
@@ -228,6 +231,19 @@ def _seed_progress(d, session_id, name, created, target=""):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(_progress_template(session_id, name, created, target))
+    except OSError:
+        return None
+    return path
+
+
+def _seed_findings(d):
+    """Create reports/findings.md for a session (never overwrites)."""
+    path = d / WORKING_DIR / "reports" / FINDINGS_FILE
+    if path.exists():
+        return path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# Findings\n\n")
     except OSError:
         return None
     return path
@@ -354,6 +370,7 @@ def _migrate_all_layouts():
     for d in entries:
         if d.is_dir():
             _migrate_layout(d)
+            _seed_findings(d)
 
 
 def bootstrap():

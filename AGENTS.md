@@ -404,7 +404,7 @@ All filesystem paths are defined in a single module. Never use `os.path.dirname(
 Elwand stores each engagement in an isolated **work session** directory. This keeps machines/domains/inventory/navigations/LLM conversation separate and makes save/restore/delete a directory operation.
 
 * Layout: `<global home>/sessions/<id>/` with the Elwand-internal state (`databases/`, `credentials/`, `handshakes/`, `logs/`, `session.json`, `meta.json`) and the agent's **working directory** `workingdirectory/` containing `reports/`, `lst/`, `rules/`, `navigations/`, `pocs/` and `cache/`. Internal dirs are created on demand; the working directory and its six subfolders are created with the session.
-* `create()` also seeds `workingdirectory/reports/progress.md` (`_seed_progress`, never overwrites) with only the `# Progress` header. The agent maintains it with `progress_append` (1-2 short Done lines per turn); Elwand appends to every user prompt a one-line note telling the model to call it.
+* `create()` also seeds `workingdirectory/reports/progress.md` (`_seed_progress`, never overwrites) with only the `# Progress` header, and `workingdirectory/reports/findings.md` (`_seed_findings`, never overwrites) with only the `# Findings` header. The agent maintains progress with `progress_append` (1-2 short Done lines per turn); Elwand appends to every user prompt a one-line note telling the model to call it. Findings are the vulnerability record (see "Findings (`reports/findings.md`)" below); `set_active()` and `bootstrap()` also seed the file in sessions created by older versions.
 * `_migrate_layout(d)` moves legacy session folders (`reports/`, `lst/`, `rules/`, `navigations/`, `pocs/`, `cache/` at the session root, plus `evidence/` → `workingdirectory/navigations/`) into the new layout; `bootstrap()` applies it to every session and `set_active()` to the one being switched to. It merges without overwriting and is idempotent.
 * `src/sessions.py` (stdlib only) provides `bootstrap()`, `create(name)`, `list_sessions()`, `read_meta()`, `rename()`, `delete()`, `set_active()`, `get_active_id()`, `session_dir()`. The active id is persisted in `<global home>/active_session`.
 * `bootstrap()` (called early in `App.__init__`, before `load_mdns_cache()`/`store.load()`) ensures a session exists, applies it via `elwand_paths.set_session_dir()`, and best-effort migrates the old flat layout into a `default` session (moving only user-created dictionaries/rules; seeded stock copies are left behind). Sessions created without a custom name are named `new1`, `new2`, … (`create(None)`); a fresh install starts as `new1`.
@@ -427,7 +427,11 @@ the tools).
 
 `reports/progress.md` is seeded by `sessions.create()` with a `# Progress` header
 only, and is an **append-only log**: `progress_append` (agent and consultor) adds
-1-2 short Done lines per turn, capped and validated in the handler. Elwand appends
+1-2 short Done lines per turn, capped and validated in the handler.
+`reports/findings.md` is seeded at the same time with a `# Findings` header; it is
+the vulnerability record and is written with `write`/`edit` only after the user
+authorizes each change (agent mode only, since `write`/`edit` are not consultor
+tools). Elwand appends
 the editable **recurrent prompt** to every user prompt (default: a `[progress]` line that asks for `progress_append` plus a `[style]` line asking for short, non-repetitive answers). The recurrent prompt lives in the user message, so it does not affect the cached prompt prefix; it is edited in Settings > Prompts with an ON/OFF switch and stored in `settings.json`. The tool is hidden from
 the console tool log. It is a normal report file, so it appears in the Reports
 view and can be read like any other report.
@@ -454,9 +458,12 @@ gated by `agent_write_exec_outside`. The `<env>` block sent to
 the `op-big-pickle` provider reports the same path, and the agent context
 (`_build_model_context`) includes it for every provider.
 
-The system prompt has a `Workspace layout:` block explaining each folder; prompts
-saved by older versions get it (and the `Navigations:` block) appended by
-`src/llm/config.py load()` — same idempotent migration as `_RENAMED_TOOLS`.
+The system prompt has a `Workspace layout:` block explaining each folder, plus
+the `Navigations:` and `Findings (reports/findings.md):` blocks. Prompts saved by
+older versions are replaced wholesale when they are still the stock prompt
+(`_OLD_DEFAULT_PROMPT_MARKER`) and lack the findings block; otherwise
+`src/llm/config.py load()` patches them in place (appends missing sections and
+removes obsolete lines) — same idempotent approach as `_RENAMED_TOOLS`.
 
 ---
 
@@ -516,8 +523,11 @@ immediately, so the next request picks it up without restarting.
 **Prompt injection** — `LLMClient._messages()` appends `render_prompt()` to the
 first system message for `agent`/`consultor` purposes, **unless the caller
 already supplied a `system` message** (compaction does, so summaries do not get
-skills). `render_prompt()` returns `""` when no skill is enabled, so nothing is
-added by default; otherwise the block is stable (cacheable prefix):
+skills). Elwand's own `_is_context` / `_is_progress` / `_is_compaction` system
+messages are ignored for that check, so the state snapshot and the compaction
+summary in the conversation do not suppress skills. `render_prompt()` returns
+`""` when no skill is enabled, so nothing is added by default; otherwise the
+block is stable (cacheable prefix):
 
 ```
 ## Skills (apply when relevant)
@@ -665,8 +675,8 @@ returned; the models are text-only).
 
 **Actions:** `open`, `goto`, `snapshot`, `find`, `content`, `click`, `fill`,
 `type`, `press`, `select`, `hover`, `scroll`, `back`, `forward`, `reload`,
-`tabs` (list/new/select/close), `eval`, `preload`, `api_log`, `screenshot`,
-`status`, `close`.
+`tabs` (list/new/select/close), `eval`, `preload`, `api_log`, `cookies`,
+`screenshot`, `status`, `close`.
 
 `preload` installs `src/tools/browser/collector.py` (hooks for `fetch`,
 `XMLHttpRequest` and `WebSocket` that append to `window.__elwand_api_log`) using
@@ -675,6 +685,17 @@ returned; the models are text-only).
 SPA shell). `api_log` returns the captured calls (method, URL, status, body),
 deduplicated and size-bounded. The collector is replaced on each preload and
 reset when switching tabs.
+
+`cookies` (`cookie_action=get|set|delete|clear`) reads the browser's cookies
+**including HttpOnly** (`Storage.getCookies`, falling back to
+`Network.getAllCookies`), filtered to the current page host by default
+(`all=true` for every domain), and returns a ready `Cookie:` header for
+`webfetch`. `set` accepts full attributes (`name`, `value`, `domain`, `path`,
+`secure`, `httpOnly`, `sameSite`, `expires`, `url`); `delete` removes by
+name/domain and `clear` wipes the domain (or everything with `all=true`). Values
+are shown because replay needs them; redact them in reports. Browser cookies are
+**not** shared with `webfetch` (each call is a fresh curl_cffi session), so the
+flow is export → pass explicitly in `headers.Cookie`.
 
 **Traffic:** the network capture shares the webrecorder CDP layer and feeds
 `surface.record_url(..., source="browser")` (Document, XHR, Fetch, EventSource
@@ -1075,7 +1096,7 @@ The **Process** view (`ProcessView`, nav name `process`) lists the tools Elwand 
   * `HashcatEngine`, `FuzzEngine`, `BruteForceEngine`, `Recorder` — wrap `_run` in `start()`.
 
   This covers console-, dialog- and agent-started engines automatically.
-* `FuzzEngine` also keeps a class-level set of running instances (`_active`) with `stop_all()` / `active_count()`. The `stop fuzzer` command (and `use fuzzer stop`) calls `FuzzEngine.stop_all()`, so agent-started fuzzers are stopped even though the App only holds one `_fuzz_engine` handle (`_fuzz_start` also assigns it for consistency).
+* `FuzzEngine` also keeps a class-level set of running instances (`_active`) with `stop_all()` / `active_count()`. The `stop fuzzer` command (and `use fuzzer stop`) calls `FuzzEngine.stop_all()`, so agent-started fuzzers are stopped even though the App only holds one `_fuzz_engine` handle (`_fuzz_start` also assigns it for consistency). The agent `fuzz_start` tool refuses to start a second scan while `active_count() > 0` (Elwand misbehaves with several fuzzers active); the system prompt tells the model to wait for the current scan and read `check_fuzz_results`.
 * Inline threads in `App` use `App._tracked_thread(name, detail, icon, target, *args)`, which registers, runs `target(*args)` in a daemon thread, and finishes it in a `finally`. Used for: TCP scan, UDP scan, WhatWeb, Port inspector, Banner grab, Host identify, Ping, Nslookup, DICMA and the System command.
 
 **The view** polls `process_registry.list_active()` every **1 s** (faster than Services, to catch short tasks), rendering columns icon · name · detail · `RUNNING` (green) + elapsed (`Ns` / `Nm Ss` / `Nh Mm`). Empty state: "No processes running.". Like other views it uses named fonts (`view_font`) and `icons.scaled(ICON_BASE)`. All entries currently use `service.png` (the `icon` field is reserved for future per-tool icons).
@@ -1185,11 +1206,11 @@ Elwand integrates with LLMs via an extensible provider system supporting any Ope
 
 **Architecture:**
 
-* `config.py` — Persists provider configs to `~/.local/share/elwand/llm.json`. Each provider key doubles as its display name (no separate `name` field). Per-provider `base_url`, `api_key`, `models`, and optional `context_limit` (manual override; blank = auto). Active model is per-provider (`active_models` dict, not global — avoids cross-provider model confusion). System prompts stored in `prompts` dict (deep-merged from defaults on load). Built-in default providers: `opencode` (free tier at `https://opencode.ai/zen/v1`, empty `api_key` — the free models don't require a key, but a user with an opencode zen subscription can fill their own key) and `ollama` (local). New installs start with `opencode` active and `big-pickle` as the model.
+* `config.py` — Persists provider configs to `~/.local/share/elwand/llm.json`. Each provider key doubles as its display name (no separate `name` field). Per-provider `base_url`, `api_key`, `models`, and optional `context_limit` (manual override; blank = auto). Active model is per-provider (`active_models` dict, not global — avoids cross-provider model confusion). System prompts stored in `prompts` dict (deep-merged from defaults on load). The default `system` prompt is the `_SYSTEM_PROMPT` constant (built from `_WEB_SESSIONS_PROMPT` + `_FINDINGS_PROMPT`); `load()` replaces a stock old prompt wholesale when it still carries `_OLD_DEFAULT_PROMPT_MARKER` and lacks the findings block, and otherwise patches the saved prompt in place (removes the obsolete "don't use markdown" and raw-POC-code lines, appends findings/web sections when missing). `_REMOVED_TOOL_PHRASES` also handles the old fuzz/reverse-shell/antibot wording, the POC rules that no longer apply and the consultor tool list. Built-in default providers: `opencode` (free tier at `https://opencode.ai/zen/v1`, empty `api_key` — the free models don't require a key, but a user with an opencode zen subscription can fill their own key) and `ollama` (local). New installs start with `opencode` active and `big-pickle` as the model.
 * `models_catalog.py` — resolves the model's real context window the way opencode does: downloads the **models.dev** catalog (`https://models.dev/api.json`) with `urllib.request` (no new deps), caches it to `~/.local/share/elwand/databases/models_catalog.json` (TTL 24h), and exposes `lookup_context_limit(model_name)`. `refresh_async()` prefetches in a daemon thread (never blocks the GUI). The OpenAI `/models` endpoint does **not** return context limits — that's why the catalog is used.
 * `ollama.py` — reads server-side state (Elwand never starts/configures the Ollama server): `list_models` (`/api/tags`), `running_context` (`/api/ps` `context_length`), `modelfile_context` (`/api/show` `num_ctx`), and `resolve_context` (running > Modelfile). Ollama's OpenAI-compatible endpoint **ignores `num_ctx`** and uses the Modelfile/server default (~4096), so for an Ollama provider `_get_model_context_limit()` uses the **server value** (cached ~15 s, refreshed in a background thread) instead of the model's theoretical max; fallback is `DEFAULT_CONTEXT` (4096). The provider editor's Detect lists the models and shows the server context (it only pre-fills the field when empty, so a user value is preserved).
 * **Ollama per-model context:** a positive provider `context_limit` is treated as the desired window and enforced by creating/using a **derived model** `<model>-ctx<N>` via `POST /api/create` (`from` the base model + `parameters.num_ctx`; it references the base blobs, so it costs almost no disk). `LLMClient._apply_ollama_context()` (called from `_ensure_client`, i.e. in a worker thread) switches the request model to that derivative; `ensure_context_model()` skips creation when it already exists. This is the only way to make a specific context effective without restarting the server (the env var `OLLAMA_CONTEXT_LENGTH` is global and needs a restart). The old `<model>-ctx<N>` variants are not deleted automatically.
-* `client.py` — `LLMClient` wraps `openai.OpenAI`. `chat()` / `chat_stream()` / `chat_with_tools()`. Prepends purpose-specific system prompt unless messages already contain a `system` role. Timeout: 300s. `chat_with_tools()` is fully streaming (`stream=True` + `stream_options={"include_usage": True}`), checks `stop_event` per chunk, and returns the accumulated final `content` string (or `None`).
+* `client.py` — `LLMClient` wraps `openai.OpenAI`. `chat()` / `chat_stream()` / `chat_with_tools()`. Prepends purpose-specific system prompt unless the caller supplied a `system` role; Elwand's own `_is_context` / `_is_progress` / `_is_compaction` system messages are ignored for that check (so skills stay injected after the state snapshot and after compaction). Timeout: 300s. `chat_with_tools()` is fully streaming (`stream=True` + `stream_options={"include_usage": True}`), checks `stop_event` per chunk, and returns the accumulated final `content` string (or `None`).
 * `settings.py` — Settings dialog: **Models** tab (provider cards, click to edit/set active) + **Prompts** tab: a large **System prompt** box (edits `prompts.system`; other prompt keys such as `investigate_interests` are preserved untouched in `llm.json` and are no longer shown) and a smaller **Recurrent prompt** box with an ON/OFF switch (default ON). The recurrent prompt is appended to every user turn in agent and consultor mode and is stored in `settings.json` as `recurrent_prompt: {enabled, text}` (`src/settings.py: DEFAULT_RECURRENT_PROMPT` / `recurrent_prompt()`); the tab's Save button writes the system prompt and the recurrent text, while toggling the switch saves immediately.
 
 **Opencode Headers Mimic (`client.py`):**
@@ -1445,8 +1466,8 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 
 | Tool | Description |
 |---|---|
-| `webfetch` | Fetch a URL as markdown or raw (`url`, optional `format`, `method`, `body`, `content_type`, `headers`, `antibot`). Uses `curl_cffi` with Chrome impersonation to defeat TLS fingerprinting. Default GET; use POST only when submitting data with explicit content_type. Use headers for custom HTTP headers (Cookie, Authorization, etc.). Ignores self-signed TLS certificates. Markdown auto-strips navigation, footers, and cookie banners. Raw format returns HTTP status, all headers, and first 60 lines of untouched body (full body saved to cache). Auto-saves the URL path (with its port/scheme) to the `directories` table only when the host matches a known machine/domain **and** the HTTP status indicates the path exists (2xx/3xx, 401/403/405) — invented/404/5xx paths are not stored. With `antibot=true`, it detects anti-bot challenges (Akamai, Cloudflare) and solves them in a real browser via CDP, falling back to a full browser render when cookie replay is rejected (cookie bound to TLS fingerprint). Registers the host (and its subdomain link) even when the path 404s, using `surface.record_url` and the final URL after redirects. |
-| `browser` | Drive a real Chromium browser over CDP for JS-heavy sites, logins and multi-step flows (`action`, `url`, `ref`, `selector`, `text`, `value`, `key`, `js`, `depth`, `tab`, `index`, `path`, `scroll`). Open/goto, `snapshot` (refs e1, e2…), click/fill/select/press, `find`, `content`, `tabs`, `eval`, `preload` (API collector/stubs), `api_log`, `screenshot`. Persistent profile; requests recorded in the surface. Not in consultor mode. |
+| `webfetch` | Fetch a URL as markdown or raw (`url`, optional `format`, `method`, `body`, `content_type`, `headers`, `antibot`). Uses `curl_cffi` with Chrome impersonation to defeat TLS fingerprinting (the UA is derived from curl_cffi's `DEFAULT_CHROME` so the UA and `sec-ch-ua`/Client Hints match; cookies are not persisted between calls — pass `headers.Cookie` explicitly). Default GET; use POST only when submitting data with explicit content_type. Use headers for custom HTTP headers (Cookie, Authorization, etc.). Ignores self-signed TLS certificates. Markdown auto-strips navigation, footers, and cookie banners. Raw format returns HTTP status, all headers, and first 60 lines of untouched body (full body saved to cache). Auto-saves the URL path (with its port/scheme) to the `directories` table only when the host matches a known machine/domain **and** the HTTP status indicates the path exists (2xx/3xx, 401/403/405) — invented/404/5xx paths are not stored. With `antibot=true`, it detects anti-bot challenges (Akamai, Cloudflare) and solves them in a real browser via CDP, falling back to a full browser render when cookie replay is rejected (cookie bound to TLS fingerprint). Registers the host (and its subdomain link) even when the path 404s, using `surface.record_url` and the final URL after redirects. Public reader proxies such as `r.jina.ai` (OSINT only, never with credentials) are **not** registered as targets: `_is_reader_proxy()` makes `_record_webfetch_result` skip host/path capture for them. |
+| `browser` | Drive a real Chromium browser over CDP for JS-heavy sites, logins and multi-step flows (`action`, `url`, `ref`, `selector`, `text`, `value`, `key`, `js`, `depth`, `tab`, `index`, `path`, `scroll`). Open/goto, `snapshot` (refs e1, e2…), click/fill/select/press, `find`, `content`, `tabs`, `eval`, `preload` (API collector/stubs), `api_log`, `cookies` (export/set/delete/clear, including HttpOnly), `screenshot`. Persistent profile; requests recorded in the surface. Not in consultor mode. |
 | `websearch` | Search the web via Exa MCP (primary) or DuckDuckGo Lite (fallback) and return results with title, URL, and snippet (`query`, optional `num_results`) |
 | `list_repo` | List files and directories in a public GitHub repository using the GitHub REST API (`owner`, `repo`, optional `path`). Returns file names, sizes, and raw download URLs. No authentication needed. |
 
@@ -1465,7 +1486,7 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 |---|---|
 | `hashcat_crack` | Crack a hash with hashcat (`hash_value` must be in inventory, `wordlist`) |
 | `bruteforce_start` | Start a brute force attack (`protocol`, `target`, optional `port`) |
-| `fuzz_start` | Start directory/vhost/DNS fuzzing (`method`, `target`, `wordlist`, optional `port`, `scheme`, `skip_codes`, `hide_size`, `workers`). Performs wildcard detection before scanning — aborts if catch-all found. Runs asynchronously — directory hits are saved (with port/scheme) to the resolved machine **and**, for domain targets, also to the domain (registered if needed); vhost/DNS hits go to `subdomains`. Use `check_fuzz_results` to retrieve them. |
+| `fuzz_start` | Start directory/vhost/DNS fuzzing (`method`, `target`, `wordlist`, optional `port`, `scheme`, `skip_codes`, `hide_size`, `workers`). Refuses while another `FuzzEngine` is active (one scan at a time). Performs wildcard detection before scanning — aborts if catch-all found. Runs asynchronously — directory hits are saved (with port/scheme) to the resolved machine **and**, for domain targets, also to the domain (registered if needed); vhost/DNS hits go to `subdomains`. Use `check_fuzz_results` to retrieve them. |
 
 **Infrastructure tools** (6) — manage services and shell sessions:
 
@@ -1515,14 +1536,14 @@ POCs (Proof of Concept) are Python scripts generated by the LLM agent to demonst
 - `check_inventory` tool provides full user, credential, password, hash, people, dictionary, and POC listings. Lists POC files alongside other inventory items.
 
 **System prompt:**
-- POC generation rules (Python 3.11+, standard library, global variables, no dedicated listener, filename comment) are part of the main `system` prompt in `src/llm/config.py`. The agent receives them automatically.
+- POC generation rules (Python 3.11+ recommended, standard library preferred, inputs as globals, no dedicated listener — the reverse-shell listener is off by default and must be started first) are part of the main `system` prompt in `src/llm/config.py`. The agent receives them automatically. POCs are not limited to Python any more; the prompt recommends Python without forbidding other languages.
 
 **Path traversal protection:**
 - `_resolve_poc_path(filename)` in `tools.py` validates that the resolved path is within the `pocs/` directory, rejecting `../` attacks.
 
 ### Reports System
 
-Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the only seeded file is `progress.md`, an append-only log written by `progress_append`). They can be created/edited manually through the GUI, or generated by the agent with `write`/`edit` (read them with `read`).
+Reports are markdown documents (`.md`) that record findings. They are stored in the session working directory under `workingdirectory/reports/` (created lazily; the seeded files are `progress.md`, an append-only log written by `progress_append`, and `findings.md`, the vulnerability record). They can be created/edited manually through the GUI, or generated by the agent with `write`/`edit` (read them with `read`).
 
 **Directory and path resolution:**
 - `src/elwand_paths.py` — `reports_dir()` returns `Path` to `<session>/workingdirectory/reports/`, created lazily.
@@ -1545,9 +1566,18 @@ Reports are markdown documents (`.md`) that record findings. They are stored in 
 - Reports are created/overwritten with `write(path="reports/<file>.md", content)` and edited with `edit`; existing files must be read first. Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
 Read tracking: `read` records the file in `_file_reads` and, when the path is inside `reports/`, in `_report_reads`; `write`/`edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
 
+**Findings (`reports/findings.md`):**
+- Seeded by `sessions.create()` (`_seed_findings`) with only `# Findings` and never overwritten; `bootstrap()`/`set_active()` seed it in sessions created by older versions.
+- It is the vulnerability record for the session (not a progress log, not a free-form report). The system prompt describes the rules; the agent writes it with `write`/`edit`, which enforce read-before-write.
+- The agent must ask the user before creating or updating any entry. Entries are numbered `F1`, `F2`, ... in recording order; IDs are never renumbered or reused.
+- Statuses: `Confirmed`, `Possible`, `False positive` (`Fixed` was intentionally dropped — remediation usually takes too long to be tracked here). `Confirmed` requires reproducible evidence from this session; anything untriggered goes to `Possible`; a failed retry is `False positive` or stays `Possible`.
+- Entry format: `## F1 — <title>` with status, severity, target, date, evidence (secrets redacted), reproduction, impact and remediation; retests update the same entry with a dated note.
+- Findings can only be written in agent mode: `write`/`edit` are not in `CONSULTOR_TOOLS`. A consultor can describe a lead in chat, but recording it requires switching to agent mode.
+- `delete all` preserves `reports/`, so findings survive an operational-data wipe; `delete report <filename>` removes the file (and its read marks) if the user asks.
+
 **Implementation details for POC generation** (`src/llm/tools.py`):
 
-- `fetch_url()` uses `curl_cffi` (Chrome impersonation) with a Chrome 143 User-Agent.
+- `fetch_url()` uses `curl_cffi` (Chrome impersonation); the User-Agent is derived from curl_cffi's `DEFAULT_CHROME` (currently Chrome 152) so it matches the impersonated `sec-ch-ua`/Client Hints.
 - On Cloudflare 403 challenges (`cf-mitigated: challenge` header), retries with `"opencode/Elwand"` User-Agent.
 - TLS certificate verification is disabled (`verify=False`) to support self-signed certificates on internal targets. `urllib3.disable_warnings()` suppresses insecure request warnings (for the fallback DuckDuckGo search).
 - HTML content is converted to markdown via `html2text` or to plain text via `html.parser` (stdlib).
@@ -1842,7 +1872,7 @@ queued prompt starts when the current worker finishes.
 | Entry | Tab mode cycle | Tab mode cycle |
 | Purpose | `"agent"` | `"consultor"` |
 | System prompt | Shared `system` prompt + `[MODE: AGENT]` message | Shared `system` prompt + `[MODE: CONSULTOR]` message (lists read-only tools) |
-| Tool calling | **Yes** — `chat_with_tools()` (all 62 tool schemas) | **Yes** — `chat_with_tools(allowed_tools=CONSULTOR_TOOLS)` (read-only tools; the rest, including the decorative `bash`, are sent but denied) |
+| Tool calling | **Yes** — `chat_with_tools()` (all 57 tool schemas) | **Yes** — `chat_with_tools(allowed_tools=CONSULTOR_TOOLS)` (read-only tools plus `progress_append`; the rest, including `bash`, `browser` and `write`/`edit`, are sent but denied) |
 | Prompt color | Blue (`#5ba3ec`) | Yellow (`#e6b422`) |
 | Context injection | Yes | Yes |
 | Shared history | Yes (`self._llm_messages`) | Yes (`self._llm_messages`) |
