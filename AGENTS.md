@@ -641,10 +641,70 @@ machine, exact registered domains or subdomains of a registered parent are
 stored). Settings > Safety → **Record HTTP traffic from bash**
 (`record_bash_http`, default ON) disables all three layers.
 
+### Browser (`src/tools/browser/`, agent tool `browser`)
+
+The agent drives a real Chromium-family browser over CDP (no Playwright/Node).
+`BrowserEngine` (singleton in `engine.py`) launches Chrome/Brave/Edge via
+`browser_finder`, port **9334**, persistent profile `browser_profile`
+(`elwand_paths.browser_profile_dir()`), normally **visible** so the user can
+finish logins/2FA/captcha; `browser_headless` (Settings > Safety, default off)
+switches it to headless. Lazy start, reused between turns, registered in the
+Process view as "Browser", stopped by `src.tools.browser.shutdown()` from
+`_on_close`. `file://` URLs are rejected. Not available in consultor mode.
+
+**Snapshots** (`snapshot.py`): a JS walker over the visible DOM returns roles,
+accessible names and state (`e1 heading "Login"`, `e2 textbox "Email" [empty]`,
+`e3 button "Entrar"`), injecting `data-elwand-ref="eN"`. Depth (default 6) and
+the node cap (400) bound the output; `find` searches it with context and
+`content` returns `body.innerText` for reading. Refs are invalidated by
+navigation; `click`/`fill`/`select`/`hover` accept a ref, a CSS selector or
+visible text. Interactions use real `Input.dispatchMouseEvent`,
+`Input.insertText` and `Input.dispatchKeyEvent` (not `el.click()`/`.value`), so
+React/Vue inputs work. Screenshots go to `cache/browser_<ts>.png` (path
+returned; the models are text-only).
+
+**Actions:** `open`, `goto`, `snapshot`, `find`, `content`, `click`, `fill`,
+`type`, `press`, `select`, `hover`, `scroll`, `back`, `forward`, `reload`,
+`tabs` (list/new/select/close), `eval`, `preload`, `api_log`, `screenshot`,
+`status`, `close`.
+
+`preload` installs `src/tools/browser/collector.py` (hooks for `fetch`,
+`XMLHttpRequest` and `WebSocket` that append to `window.__elwand_api_log`) using
+`Page.addScriptToEvaluateOnNewDocument` and reloads; it also accepts a custom
+`js` script (used by the api-recon skill to stub login/permissions and mount a
+SPA shell). `api_log` returns the captured calls (method, URL, status, body),
+deduplicated and size-bounded. The collector is replaced on each preload and
+reset when switching tabs.
+
+**Traffic:** the network capture shares the webrecorder CDP layer and feeds
+`surface.record_url(..., source="browser")` (Document, XHR, Fetch, EventSource
+and WebSocket; images/fonts/css/media are skipped). `goto` registers the target
+host as a new root **before** navigating (like webfetch), so the document and
+its paths are stored; requests to other hosts are recorded only when those
+hosts are already in scope.
+
+**Navigation recording:** every browser session also writes a full navigation
+under `navigations/browser_<host>_<timestamp>/` through the shared
+`src/tools/webrecorder/writer.py::NavigationWriter` (same `session.json`,
+`events.jsonl`, `NNNN_METHOD_path/` request dirs and WS/SSE logs as the
+webrecorder). It starts on the first `goto`, records the **active tab**, flushes
+`session.json` every 2 s (`_maybe_flush`) and finalizes on `browser close`, when
+the browser dies, and in `shutdown()` — so stopping the tool mid-way still leaves
+a valid recording with the requests seen so far. The engine consumes CDP events
+on a dedicated writer thread (the socket reader only enqueues them), because a
+synchronous `getResponseBody` from the reader thread would deadlock.
+
+Shipped skills: `src/skills/web/browser/SKILL.md` and
+`src/skills/web/api-recon/` (both disabled by default). The api-recon skill maps
+the api-recon methodology to Elwand's tools and ships standard-library
+`harvest_static.py` / `spider_mpa.py`; its long-form recipes live in
+`reference.md` (read on demand, not injected), and it uses `browser preload` /
+`api_log` for the runtime phase.
+
 ### Directories as a tree (`src/gui/views/dirtree.py`)
 
 `MachineDetailView` and `DomainDetailView` render the stored `directories` paths as an alphabetical ASCII tree (not a flat list). `dirtree.py` (pure Python; `insert_clickable_tree` lazily imports tkinter) provides:
-* `normalize_path` — leading `/`, collapse `//`, strip trailing `/`.
+* `normalize_path` — leading `/`, collapse `//`, strip trailing `/` (lives in `src/dirutil.py`; `dirtree` re-exports it, and the `manage_endpoint` tool uses the same normalization).
 * `render_tree(paths)` — nested tree, **sorted case-insensitively per level**, box-drawing connectors; **implied parents are created** (a stored `/admin/login` yields an `admin` node). Root line is `/`.
 * `base_url(host, ports, preferred=None)` — `scheme://host[:port]`, preferring a domain's stored `protocol`; otherwise HTTPS inferred from `_HTTPS_PORTS`/web-service ports; standard ports (80/443) omitted, non-standard kept.
 
@@ -652,7 +712,7 @@ stored). Settings > Safety → **Record HTTP traffic from bash**
 
 **Per-port storage:** the `directories` table carries `port INTEGER` and `scheme TEXT` (idempotent migration `_migrate_directories` in both `machine_db` and `domain_db`; legacy rows stay `NULL`). `save_directory(id_or_domain, path, port=None, scheme="")` dedups by `(path, port, scheme)`, and `load_directories` returns `(path, discovered_at, port, scheme)` tuples. `src/dirutil.py` (`group_directories`, `port_label`) groups rows by `(scheme, port)`; the views render **one tree per port** (so a machine/domain with several HTTP/HTTPS services gets separate trees) and the copied URL uses that group's port/scheme. `webfetch`, the webrecorder, the fuzzer GUI and the agent `fuzz_start` pass the real port/scheme; `fuzz_start` also saves to the **domain** (registering it if needed) in addition to the resolved machine.
 
-**Inline actions, notes & delete:** clicking a node expands a compact **inline** row right below it (pushing the tree down; embedded via `Text.window_create`) with mini `copy` / `delete` buttons and a `note:` entry; clicking the same node again collapses it. The row is tracked per view as `_expanded_dir = (scheme, port, path)` plus `_expanded_note` (kept across re-renders), and an expanding an implied parent is allowed (delete is disabled there). Notes are stored per `(path, port, scheme)` in a `directory_notes` table (both DBs: `set_directory_note` / `load_directory_notes`; empty removes it) and rendered inline after the node name in `MUTED`. `delete_directory()` removes the discovered `directories` row (and its note). The buttons are icon `tk.Label`s using `icons.copy_icon()` / `icons.delete_icon()` (both 20px scaled, optional text fallback), so the copy icon (`src/icons/copy.png`) matches the delete cross (soft white disc + bright glyph). The old `close_menu()`/Toplevel popup was removed. Node tag clicks return `"break"` and a widget-level press/motion guard (installed once per `Text`) prevents Tk's class binding from starting an accidental text selection when a node is clicked/dragged (normal text selection on non-node text still works).
+**Inline actions, notes & delete:** clicking a node expands a compact **inline** row right below it (pushing the tree down; embedded via `Text.window_create`) with mini `copy` / `delete` buttons and a `note:` entry; clicking the same node again collapses it. The row is tracked per view as `_expanded_dir = (scheme, port, path)` plus `_expanded_note` (kept across re-renders), and an expanding an implied parent is allowed (delete is disabled there). Notes are stored per `(path, port, scheme)` in a `directory_notes` table (both DBs: `set_directory_note` / `load_directory_notes`; empty removes it) and rendered inline after the node name in `MUTED`. `delete_directory()` removes the discovered `directories` row (and its note). The agent can manage the same rows/notes with the `manage_endpoint` tool (add/delete/note), which writes the `directories` and `directory_notes` tables through `domain_db`/`machine_db`. The buttons are icon `tk.Label`s using `icons.copy_icon()` / `icons.delete_icon()` (both 20px scaled, optional text fallback), so the copy icon (`src/icons/copy.png`) matches the delete cross (soft white disc + bright glyph). The old `close_menu()`/Toplevel popup was removed. Node tag clicks return `"break"` and a widget-level press/motion guard (installed once per `Text`) prevents Tk's class binding from starting an accidental text selection when a node is clicked/dragged (normal text selection on non-node text still works).
 
 ### Fuzzer URL protocol (`src/gui/dialogs/fuzz.py`)
 
@@ -667,7 +727,7 @@ User preferences are persisted to `~/.local/share/elwand/settings.json`.
 * `load()` / `save()` — read/write JSON with thread-safe I/O.
 * `get(key, default)` / `set(key, value)` — access in-memory dict, thread-safe.
 * Settings are loaded once at startup (`App.__init__`) and saved on every font/zoom change and on graceful shutdown (`_on_close`).
-* Keys in use: `console_font_size`, `view_scale`, `console_markdown`, `recurrent_prompt` (`{enabled, text}`), `skills` (**per-skill enabled map**, e.g. `{"web/web-surface": true}`; missing = disabled), `agent_default_shell_access`, `agent_write_exec_outside`, `record_bash_http`, and the `ui_scale`/`dpi` overrides read by `windowing`.
+* Keys in use: `console_font_size`, `view_scale`, `console_markdown`, `recurrent_prompt` (`{enabled, text}`), `skills` (**per-skill enabled map**, e.g. `{"web/web-surface": true}`; missing = disabled), `agent_default_shell_access`, `agent_write_exec_outside`, `record_bash_http`, `browser_headless`, and the `ui_scale`/`dpi` overrides read by `windowing`.
 
 ---
 
@@ -1081,6 +1141,13 @@ redirects/HEAD/failed/cached entries are stored with `body.skipped` or no body,
 requests still in flight when the recording stops are flushed without a body,
 and bodies are never written as text when they are binary.
 
+**Shared writer:** `src/tools/webrecorder/writer.py::NavigationWriter` owns the
+layout below; both `Recorder` (webrecorder) and `BrowserEngine` (agent browser)
+feed it CDP events. It writes each request as it completes, updates
+`session.json` live (every 2 s and on frame navigations) and finalizes the
+in-flight requests + WS/SSE/cert summaries on stop, so an interrupted session
+still leaves a valid recording.
+
 Reading (agent): use `read` (offset/limit paging, binary files are rejected and
 images reported) or `grep`; `check_navigations` lists files with their sizes.
 
@@ -1203,7 +1270,7 @@ The provider editor lives in `src/gui/dialogs/settings.py` as the module-level `
 
 ### Agent Tool-Calling (`src/llm/client.py` → `chat_with_tools()`)
 
-The agent mode gives the LLM the ability to call **55 tool schemas** that read, write, execute and modify application state and trigger network operations. There are no decorative placeholders. It is activated by cycling into agent mode with **Tab** (see "Console integration").
+The agent mode gives the LLM the ability to call **57 tool schemas** that read, write, execute and modify application state and trigger network operations. There are no decorative placeholders. It is activated by cycling into agent mode with **Tab** (see "Console integration").
 
 **Tool-calling loop** (fully streaming):
 
@@ -1280,17 +1347,17 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 
 `bash` is a real execution tool (see Files below) and is intentionally **not** in `CONSULTOR_TOOLS`.
 
-**55 functional tools** in eight categories:
+**57 functional tools** in eight categories:
 
-**Data tools** (23) — query and manipulate inventory, no `tool_context` needed:
+**Data tools** (24) — query and manipulate inventory, no `tool_context` needed:
 
 **Query tools:**
 
 | Tool | Description |
 |---|---|
 | `check_status` | Get current Elwand state summary: all machine IPs with hostname, domain, device type, and port counts; all domain names; plus counts of users, credentials, passwords, hashes, navigations, shell sessions |
-| `check_machine` | Get all known info about a machine (IP, hostname, IPv6, MAC, model, device type, OS, domain, timestamps, ports, banners, web services, users) |
-| `check_domain` | Get all known info about a domain (subdomains with IP/last seen/endpoint count, directories, web services, machines) |
+| `check_machine` | Get all known info about a machine (IP, hostname, IPv6, MAC, model, device type, OS, domain, timestamps, ports, banners, directories with notes, web services, users) |
+| `check_domain` | Get all known info about a domain (subdomains with IP/last seen/endpoint count, directories with notes, web services, machines) |
 | `check_inventory` | Get full inventory: users, credentials, passwords, hashes, people, tickets, dictionaries, rules |
 | `check_hash` | List all hashes (truncated). With `hash_id`: return full hash value and details |
 | `check_shells` | List all shell sessions with ID, type, status, active flag, IP, ports, OS, timestamps |
@@ -1313,6 +1380,7 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 | `delete_credential` | Delete credential by username |
 | `delete_machine` | Delete machine by IP or ID |
 | `delete_domain` | Delete domain by name |
+| `manage_endpoint` | Add, delete or annotate an endpoint (`action`: add/delete/note; `target`: domain/subdomain, machine IP or #id; `path`; optional `port`/`scheme`; `note`). Normalizes the path, infers port/scheme (https->443, http->80, port->scheme), auto-registers an unknown host on add (machines must exist), requires the endpoint to exist for note/delete, and deleting also removes its note. |
 | `delete_password` | Delete password from inventory |
 | `add_person` | Add a person to the people inventory (`first_name`, `last_name`, `company`, `domain`, `username`, `role`, `linkedin_url`, `source`, `interests`) |
 | `delete_person` | Delete a person by ID |
@@ -1373,11 +1441,12 @@ Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` f
 | `port_inspector` | Inspect a TCP port by sending service-specific probes. Synchronous — returns identified service banners directly |
 | `bannergrab` | Open a raw TCP connection to an IP:port and wait up to 2s for a banner/response. Synchronous — returns received data directly |
 
-**Web tools** (3) — fetch URLs, search the web, and browse GitHub repos, no `tool_context` needed:
+**Web tools** (4) — fetch URLs, drive a real browser, search the web, and browse GitHub repos, no `tool_context` needed:
 
 | Tool | Description |
 |---|---|
 | `webfetch` | Fetch a URL as markdown or raw (`url`, optional `format`, `method`, `body`, `content_type`, `headers`, `antibot`). Uses `curl_cffi` with Chrome impersonation to defeat TLS fingerprinting. Default GET; use POST only when submitting data with explicit content_type. Use headers for custom HTTP headers (Cookie, Authorization, etc.). Ignores self-signed TLS certificates. Markdown auto-strips navigation, footers, and cookie banners. Raw format returns HTTP status, all headers, and first 60 lines of untouched body (full body saved to cache). Auto-saves the URL path (with its port/scheme) to the `directories` table only when the host matches a known machine/domain **and** the HTTP status indicates the path exists (2xx/3xx, 401/403/405) — invented/404/5xx paths are not stored. With `antibot=true`, it detects anti-bot challenges (Akamai, Cloudflare) and solves them in a real browser via CDP, falling back to a full browser render when cookie replay is rejected (cookie bound to TLS fingerprint). Registers the host (and its subdomain link) even when the path 404s, using `surface.record_url` and the final URL after redirects. |
+| `browser` | Drive a real Chromium browser over CDP for JS-heavy sites, logins and multi-step flows (`action`, `url`, `ref`, `selector`, `text`, `value`, `key`, `js`, `depth`, `tab`, `index`, `path`, `scroll`). Open/goto, `snapshot` (refs e1, e2…), click/fill/select/press, `find`, `content`, `tabs`, `eval`, `preload` (API collector/stubs), `api_log`, `screenshot`. Persistent profile; requests recorded in the surface. Not in consultor mode. |
 | `websearch` | Search the web via Exa MCP (primary) or DuckDuckGo Lite (fallback) and return results with title, URL, and snippet (`query`, optional `num_results`) |
 | `list_repo` | List files and directories in a public GitHub repository using the GitHub REST API (`owner`, `repo`, optional `path`). Returns file names, sizes, and raw download URLs. No authentication needed. |
 

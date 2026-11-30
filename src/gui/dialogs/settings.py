@@ -252,6 +252,23 @@ class SettingsDialog(tk.Toplevel):
         self._bash_http_toggle.bind("<Button-1>", lambda e: self._toggle_bash_http())
         self._refresh_bash_http_toggle()
 
+        tk.Label(
+            content,
+            text="  Browser runs headless (restart the browser to apply)",
+            font=fonts.view_font(11), fg=FG, bg=BG_WIDGET,
+        ).grid(row=3, column=0, sticky="w", padx=15, pady=(6, 12))
+
+        self._headless_var = tk.BooleanVar(
+            value=_app_settings.get("browser_headless", False))
+        self._headless_toggle = tk.Label(
+            content, text="", bg=BG_WIDGET,
+            font=fonts.view_font_bold(11),
+            cursor="", padx=8, pady=4,
+        )
+        self._headless_toggle.grid(row=3, column=1, sticky="e", padx=15, pady=(6, 12))
+        self._headless_toggle.bind("<Button-1>", lambda e: self._toggle_headless())
+        self._refresh_headless_toggle()
+
     def _refresh_shell_access_toggle(self):
         on = self._shell_access_var.get()
         self._shell_access_toggle.config(
@@ -293,6 +310,20 @@ class SettingsDialog(tk.Toplevel):
         _app_settings.set("record_bash_http", not current)
         _app_settings.save()
         self._refresh_bash_http_toggle()
+
+    def _refresh_headless_toggle(self):
+        on = self._headless_var.get()
+        self._headless_toggle.config(
+            text="  ON  " if on else " OFF ",
+            fg="#00cc66" if on else "#888888",
+        )
+
+    def _toggle_headless(self):
+        current = self._headless_var.get()
+        self._headless_var.set(not current)
+        _app_settings.set("browser_headless", not current)
+        _app_settings.save()
+        self._refresh_headless_toggle()
 
     def _build_console_tab(self, parent):
         parent.columnconfigure(0, weight=1)

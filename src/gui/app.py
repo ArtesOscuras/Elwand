@@ -5402,6 +5402,8 @@ class App(tk.Tk):
             return " ".join(str(value or "").split())
 
         def _tool_display(name, result):
+            if name == "browser":
+                return _one(result.split("\n", 1)[0])[:117]
             if name in ("check_machine", "check_status", "check_inventory",
                         "check_domain", "list_repo"):
                 return _one(result.split("\n", 1)[0]) + "..."
@@ -7575,6 +7577,11 @@ class App(tk.Tk):
                     _exe.shutdown(wait=False, cancel_futures=True)
                 except Exception:
                     pass
+        try:
+            from src.tools.browser import shutdown as _browser_shutdown
+            _browser_shutdown()
+        except Exception:
+            pass
         stop_machines_autosave()
         store.save()
         save_mdns_cache()

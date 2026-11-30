@@ -7,20 +7,7 @@ to the clipboard when a node is clicked.
 
 # Ports considered HTTPS when guessing the scheme of a web target.
 from src.webscheme import HTTPS_PORTS as _HTTPS_PORTS
-
-
-def normalize_path(p):
-    """Canonicalize a URL path (leading '/', no '//', no trailing '/')."""
-    p = (p or "").strip()
-    if not p:
-        return "/"
-    if not p.startswith("/"):
-        p = "/" + p
-    while "//" in p:
-        p = p.replace("//", "/")
-    if len(p) > 1:
-        p = p.rstrip("/")
-    return p or "/"
+from src.dirutil import normalize_path  # noqa: F401 (re-exported)
 
 
 def build_tree(paths):

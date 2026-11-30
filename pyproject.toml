@@ -34,4 +34,4 @@ include-package-data = true
 include = ["src*"]
 
 [tool.setuptools.package-data]
-src = ["fonts/*", "icons/*", "data/*", "data/rt2800/*", "lst/*", "rules/*", "skills/*", "skills/*/*", "skills/*/*/*"]
+src = ["fonts/*", "icons/*", "data/*", "data/rt2800/*", "lst/*", "rules/*", "skills/*", "skills/*/*", "skills/*/*/*", "skills/*/*/*/*"]

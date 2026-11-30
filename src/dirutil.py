@@ -1,6 +1,20 @@
 """Helpers for the stored directory rows (path, discovered_at, port, scheme)."""
 
 
+def normalize_path(p):
+    """Canonicalize a URL path (leading '/', no '//', no trailing '/')."""
+    p = (p or "").strip()
+    if not p:
+        return "/"
+    if not p.startswith("/"):
+        p = "/" + p
+    while "//" in p:
+        p = p.replace("//", "/")
+    if len(p) > 1:
+        p = p.rstrip("/")
+    return p or "/"
+
+
 def group_directories(rows):
     """Group directory rows by (scheme, port).
 

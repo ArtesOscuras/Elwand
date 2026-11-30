@@ -168,6 +168,12 @@ def antibot_profile_dir() -> Path:
     p.mkdir(parents=True, exist_ok=True)
     return p
 
+def browser_profile_dir() -> Path:
+    """Persistent profile used by the agent's browser tool."""
+    p = global_home() / "browser_profile"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
 def settings_file() -> Path:
     return global_home() / "settings.json"
 

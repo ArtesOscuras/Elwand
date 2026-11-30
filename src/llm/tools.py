@@ -599,6 +599,25 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "manage_endpoint",
+            "description": "Manage the endpoints (paths) stored for a domain, subdomain or machine: add, delete or annotate. target is the exact host record (a registered domain/subdomain; an unknown host is auto-registered on add) or a machine IP/#id. path is normalized (leading '/', no trailing '/'); port and scheme are optional and inferred from each other (https->443, http->80, port->scheme). note sets/updates the comment; an empty note removes it. Deleting an endpoint also removes its note.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "delete", "note"], "description": "add, delete or note."},
+                    "target": {"type": "string", "description": "Domain/subdomain name, machine IP or #id."},
+                    "path": {"type": "string", "description": "Endpoint path (e.g. /admin/login)."},
+                    "port": {"type": "integer", "description": "Optional port (1-65535). Inferred from scheme when omitted."},
+                    "scheme": {"type": "string", "enum": ["http", "https"], "description": "Optional scheme. Inferred from the port when omitted."},
+                    "note": {"type": "string", "description": "Comment for action=note (empty removes it)."},
+                },
+                "required": ["action", "target", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "delete_domain",
             "description": "Delete a domain from the inventory.",
             "parameters": {
@@ -643,6 +662,32 @@ TOOLS = [
                     "antibot": {"type": "boolean", "description": "If true, attempt to bypass anti-bot challenges (Akamai, Cloudflare) by solving them in a real browser."},
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser",
+            "description": "Drive a real Chromium browser (CDP) for JS-heavy sites, logins and multi-step flows. Open/goto a page, then run 'snapshot' to get a compact map of the page with element refs (e1, e2...), and interact by ref: click, fill, select, press. Use 'content' to read page text, 'find' to locate elements in a large page, 'eval' for custom JS, 'tabs' for tabs and 'screenshot' for an image. 'preload' installs an API collector (fetch/XHR/WS) before the page code runs and reloads; 'api_log' returns the captured calls. The browser is persistent (cookies/logins survive between turns) and requests are recorded in the inventory. Prefer webfetch for simple HTTP reads.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["open", "goto", "snapshot", "find", "content", "click", "fill", "type", "press", "select", "hover", "scroll", "back", "forward", "reload", "tabs", "eval", "preload", "api_log", "screenshot", "status", "close"], "description": "Action to perform."},
+                    "url": {"type": "string", "description": "URL for open/goto."},
+                    "ref": {"type": "string", "description": "Element ref from snapshot (e.g. e12) for click/fill/select/hover."},
+                    "selector": {"type": "string", "description": "CSS selector fallback when no ref is available (click/fill/select/hover)."},
+                    "text": {"type": "string", "description": "For click/hover, visible text of the element; for fill/type/find, the text to enter or search."},
+                    "value": {"type": "string", "description": "Option value for select."},
+                    "key": {"type": "string", "description": "Key for press (Enter, Tab, Escape, ArrowDown, ...)."},
+                    "js": {"type": "string", "description": "JavaScript expression for eval."},
+                    "depth": {"type": "integer", "description": "Snapshot depth (default 6)."},
+                    "tab": {"type": "string", "enum": ["list", "new", "select", "close"], "description": "Tabs sub-action (default list)."},
+                    "index": {"type": "integer", "description": "Tab index for tabs select/close (default 0)."},
+                    "path": {"type": "string", "description": "Screenshot path (default cache/browser_<ts>.png)."},
+                    "scroll": {"type": "integer", "description": "Pixels to scroll (default 600)."},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -975,6 +1020,7 @@ MAX_TOOL_BYTES = 50 * 1024
 TOOL_BYTE_LIMITS = {
     "read": 60 * 1024,
     "bash": 60 * 1024,
+    "browser": 24 * 1024,
     "port_inspector": 2000,
     "check_machine": 3000,
     "websearch": 8000,
@@ -1734,10 +1780,12 @@ def _check_machine(args, ctx=None):
         dirs = machine_db.load_directories(m.id)
         if dirs:
             from src.dirutil import group_directories, port_label
+            notes = machine_db.load_directory_notes(m.id)
             groups = group_directories(dirs)
             lines.append(f"  Directories ({len(dirs)}) across {len(groups)} port(s):")
             for scheme, port, paths in groups:
-                shown = ", ".join(paths[:20])
+                shown = ", ".join(_endpoint_label(p, notes, port, scheme)
+                                  for p in paths[:20])
                 more = f" (+{len(paths) - 20} more)" if len(paths) > 20 else ""
                 lines.append(f"    [{port_label(scheme, port)}] {shown}{more}")
     except Exception:
@@ -1799,10 +1847,12 @@ def _check_domain(args, ctx=None):
         dirs = domain_db.load_directories(domain)
         if dirs:
             from src.dirutil import group_directories, port_label
+            notes = domain_db.load_directory_notes(domain)
             groups = group_directories(dirs)
             lines.append(f"  Directories ({len(dirs)}) across {len(groups)} port(s):")
             for scheme, port, paths in groups:
-                shown = ", ".join(paths[:20])
+                shown = ", ".join(_endpoint_label(p, notes, port, scheme)
+                                  for p in paths[:20])
                 more = f" (+{len(paths) - 20} more)" if len(paths) > 20 else ""
                 lines.append(f"    [{port_label(scheme, port)}] {shown}{more}")
     except Exception:
@@ -2326,10 +2376,12 @@ def _check_fuzz_results(args, ctx=None):
     if dir_rows:
         from src.dirutil import group_directories, port_label
         lines.append(f"\nSaved directories ({len(dir_rows)} total):")
+        notes = machine_db.load_directory_notes(machine.id)
         for scheme, port, paths in group_directories(dir_rows[start:end]):
             label = port_label(scheme, port)
             for path in paths:
-                lines.append(f"  [{label}] {path}")
+                lines.append(
+                    f"  [{label}] {_endpoint_label(path, notes, port, scheme)}")
         if end < len(dir_rows):
             lines.append(
                 f"  ... {len(dir_rows) - end} more — use offset={end + 1}")
@@ -2610,6 +2662,122 @@ def _delete_domain(args, ctx=None):
     return f"Domain '{domain}' not found."
 
 
+@register("manage_endpoint")
+def _manage_endpoint(args, ctx=None):
+    from src.machines import store, machine_db, domain_db, surface
+    from src.dirutil import normalize_path, port_label
+    from src.webscheme import scheme_for_port
+
+    action = str(args.get("action", "") or "").strip().lower()
+    if action not in ("add", "delete", "note"):
+        return "Error: action must be add, delete or note."
+    raw_target = str(args.get("target", "") or "").strip()
+    if not raw_target:
+        return ("Error: target is required (domain/subdomain, machine IP or "
+                "#id).")
+    raw_path = str(args.get("path", "") or "").strip()
+    if not raw_path:
+        return "Error: path is required (e.g. /admin/login)."
+    path = normalize_path(raw_path)
+
+    scheme = str(args.get("scheme", "") or "").strip().lower()
+    if scheme not in ("", "http", "https"):
+        return "Error: scheme must be 'http' or 'https'."
+    raw_port = args.get("port")
+    port = None
+    if raw_port not in (None, ""):
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            return "Error: port must be an integer."
+        if port < 1 or port > 65535:
+            return "Error: port must be between 1 and 65535."
+    if port is None and scheme:
+        port = 443 if scheme == "https" else 80
+    if not scheme and port is not None:
+        scheme = scheme_for_port(port)
+    if port is None:
+        scheme = ""
+
+    def _find_machine(ref):
+        machine = store.get(ref)
+        if machine:
+            return machine
+        token = ref.lstrip("#")
+        if token.isdigit():
+            for m in store.get_all():
+                if str(m.id) == token:
+                    return m
+        return None
+
+    machine = _find_machine(raw_target)
+    host = None
+    if machine is None:
+        host = surface.normalize_host(raw_target)
+        if not host:
+            return f"Error: invalid target: {raw_target}"
+
+    def _existing():
+        if machine is not None:
+            rows = machine_db.load_directories(machine.id)
+        else:
+            if not domain_db.exists(host):
+                return None
+            rows = domain_db.load_directories(host)
+        for row in rows:
+            rpath = row[0]
+            rport = row[2] if len(row) > 2 else None
+            rscheme = (row[3] if len(row) > 3 else None) or ""
+            if rpath == path and rport == port and rscheme == scheme:
+                return row
+        return None
+
+    where = (f"machine #{machine.id} ({machine.ip})" if machine is not None
+             else host)
+    label = port_label(scheme, port)
+
+    if action == "add":
+        if machine is None and not domain_db.exists(host):
+            target = surface.ensure_host(host, source="agent",
+                                         allow_new_root=True)
+            if not target:
+                return (f"Error: could not register host {host}. Add the "
+                        f"machine/domain first.")
+        if _existing() is not None:
+            return f"Endpoint already registered on {where}: {path} [{label}]"
+        if machine is not None:
+            machine_db.save_directory(machine.id, path, port, scheme)
+        else:
+            domain_db.save_directory(host, path, port, scheme)
+        return f"Endpoint added on {where}: {path} [{label}]"
+
+    if action == "delete":
+        if machine is None and not domain_db.exists(host):
+            return f"Error: domain not found: {host}"
+        if machine is not None:
+            deleted = machine_db.delete_directory(machine.id, path, port, scheme)
+        else:
+            deleted = domain_db.delete_directory(host, path, port, scheme)
+        if not deleted:
+            return f"Endpoint not found on {where}: {path} [{label}]"
+        return (f"Endpoint deleted from {where}: {path} [{label}] "
+                f"(note removed too)")
+
+    note = str(args.get("note", "") or "").strip()
+    if machine is None and not domain_db.exists(host):
+        return f"Error: domain not found: {host}"
+    if _existing() is None:
+        return (f"Error: endpoint not registered on {where}: {path} [{label}]. "
+                f"Add it first.")
+    if machine is not None:
+        machine_db.set_directory_note(machine.id, path, port, scheme, note)
+    else:
+        domain_db.set_directory_note(host, path, port, scheme, note)
+    if note:
+        return f"Note set on {where}: {path} [{label}] -> {note}"
+    return f"Note removed from {where}: {path} [{label}]"
+
+
 @register("delete_password")
 def _delete_password(args, ctx=None):
     from src.machines.credential_db import delete_password, load_passwords
@@ -2618,6 +2786,21 @@ def _delete_password(args, ctx=None):
         delete_password(pwd)
         return f"Password deleted."
     return f"Password not found."
+
+
+def _endpoint_label(path, notes, port, scheme, limit=80):
+    """Path plus its stored note (when present), bounded for tool output."""
+    try:
+        from src.dirutil import note_key
+        note = (notes or {}).get(note_key(path, port, scheme), "")
+    except Exception:
+        note = ""
+    if not note:
+        return path
+    note = " ".join(str(note).split())
+    if len(note) > limit:
+        note = note[:limit - 1] + "\u2026"
+    return f"{path} ({note})"
 
 
 def _is_ip_host(host):
@@ -2802,6 +2985,73 @@ def _webfetch(args, ctx=None):
                             headers=headers, session=session,
                             challenged=challenged)
     return result
+
+
+@register("browser")
+def _browser(args, ctx=None):
+    from src.tools.browser import get_engine
+    action = str(args.get("action", "") or "").strip().lower()
+    ref = args.get("ref") or None
+    selector = args.get("selector") or None
+    text = args.get("text")
+    try:
+        engine = get_engine()
+        if action == "open":
+            return engine.open(args.get("url") or None)
+        if action == "goto":
+            return engine.goto(args.get("url") or "")
+        if action == "snapshot":
+            try:
+                depth = int(args.get("depth") or 6)
+            except (TypeError, ValueError):
+                depth = 6
+            return engine.snapshot(depth=depth)
+        if action == "find":
+            return engine.find(text or "")
+        if action == "content":
+            return engine.content()
+        if action == "click":
+            return engine.click(ref=ref, selector=selector, text=text)
+        if action == "fill":
+            return engine.fill(text or "", ref=ref, selector=selector)
+        if action == "type":
+            return engine.type_text(text or "")
+        if action == "press":
+            return engine.press(args.get("key") or "Enter")
+        if action == "select":
+            return engine.select(args.get("value") or "", ref=ref,
+                                 selector=selector)
+        if action == "hover":
+            return engine.hover(ref=ref, selector=selector, text=text)
+        if action == "scroll":
+            return engine.scroll(args.get("scroll") or 600)
+        if action == "back":
+            return engine.back()
+        if action == "forward":
+            return engine.forward()
+        if action == "reload":
+            return engine.reload()
+        if action == "tabs":
+            try:
+                index = int(args.get("index") or 0)
+            except (TypeError, ValueError):
+                index = 0
+            return engine.tabs(args.get("tab") or "list", index)
+        if action == "eval":
+            return engine.evaluate(args.get("js") or "")
+        if action == "preload":
+            return engine.preload(args.get("js") or None)
+        if action == "api_log":
+            return engine.api_log()
+        if action == "screenshot":
+            return engine.screenshot(args.get("path") or None)
+        if action == "status":
+            return engine.status()
+        if action == "close":
+            return engine.close()
+        return f"Unknown browser action: {action}"
+    except Exception as e:
+        return f"Browser error: {e}"
 
 
 @register("websearch")
