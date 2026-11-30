@@ -864,8 +864,10 @@ TOOLS = [
             "name": "fuzz_start",
             "description": (
                 "Start an async fuzzing scan (directory, vhost, or DNS). "
-                "Returns immediately — results are saved and can be retrieved with check_fuzz_results. "
-                "Aborts if wildcard/catch-all is detected."
+                "Simulates Chrome with curl_cffi by default; 3xx redirects are "
+                "NOT followed unless follow_redirects is set. "
+                "Returns immediately — results are saved and can be retrieved "
+                "with check_fuzz_results. Aborts if wildcard/catch-all is detected."
             ),
             "parameters": {
                 "type": "object",
@@ -873,8 +875,12 @@ TOOLS = [
                     "method": {"type": "string", "enum": ["directory", "vhost", "dns"], "description": "Fuzzing method: 'directory' for URL paths, 'vhost' for virtual hosts, 'dns' for DNS subdomains"},
                     "target": {"type": "string", "description": "Target IP address, machine ID, or domain name"},
                     "wordlist": {"type": "string", "description": "Wordlist filename from the wordlist directory (e.g. 'common.txt', 'subdomains.txt')"},
-                    "port": {"type": "integer", "description": "Port number (default: 80). Only used for 'directory' method."},
+                    "port": {"type": "integer", "description": "Port number (default: 80). Used for 'directory'."},
                     "scheme": {"type": "string", "enum": ["http", "https"], "description": "HTTP or HTTPS (default: http). Ignores self-signed certificates."},
+                    "http_method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"], "description": "HTTP method (default: GET)."},
+                    "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default: false). When false, the 3xx status and Location are reported."},
+                    "impersonate": {"type": "boolean", "description": "Simulate a Chrome browser with curl_cffi (default: true). Set false to use the standard library (urllib) without Chrome headers/cookies."},
+                    "dns_only": {"type": "boolean", "description": "For method 'dns': resolve names with the system resolver instead of sending HTTP requests (default: false)."},
                     "skip_codes": {"type": "array", "items": {"type": "integer"}, "description": "HTTP status codes to skip/ignore (default: [404]). Pass empty array to show all codes."},
                     "hide_size": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2, "description": "Hide responses whose body size (bytes) falls within [min, max] range. Both inclusive."},
                     "workers": {"type": "integer", "description": "Number of concurrent threads (default: 50). Reduce if server is slow or blocking requests."},
@@ -3369,7 +3375,7 @@ def _bruteforce_start(args, ctx=None):
 def _fuzz_start(args, ctx=None):
     if not ctx:
         return "Cannot start fuzzer: no tool context available."
-    method = args.get("method", "")
+    method = str(args.get("method", "") or "").lower()
     target = args.get("target", "")
     wordlist = args.get("wordlist", "")
     port = args.get("port", 80)
@@ -3377,6 +3383,10 @@ def _fuzz_start(args, ctx=None):
     skip_codes = args.get("skip_codes", [404]) or []
     hide_size = args.get("hide_size")
     workers = int(args.get("workers", 50))
+    http_method = str(args.get("http_method", "GET") or "GET").upper()
+    follow_redirects = bool(args.get("follow_redirects", False))
+    impersonate = bool(args.get("impersonate", True))
+    dns_only = bool(args.get("dns_only", False)) and method == "dns"
     if hide_size and len(hide_size) == 2:
         hide_size = tuple(hide_size)
     else:
@@ -3386,6 +3396,10 @@ def _fuzz_start(args, ctx=None):
     if not method or not target or not wordlist:
         return "Missing method, target, or wordlist."
     from src.tools.fuzz import FuzzEngine
+    from src.tools.fuzz.engine import HTTP_METHODS, SHOW_CODES as ENGINE_CODES
+    if http_method not in HTTP_METHODS:
+        return (f"Unsupported http_method: {http_method}. "
+                f"Use one of: {', '.join(HTTP_METHODS)}.")
     if FuzzEngine.active_count() > 0:
         return ("A fuzz scan is already running. Wait for it to finish "
                 "(check_fuzz_results) before starting another.")
@@ -3402,49 +3416,7 @@ def _fuzz_start(args, ctx=None):
     if method == "directory":
         url_template = f"{scheme}://{display_target}:{port}/FUZZ"
 
-    import random, string, ssl, urllib.request
-    word = ''.join(random.choices(string.ascii_lowercase, k=10))
-    if method == "directory":
-        url = url_template.replace("FUZZ", word)
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "Elwand/1.0"})
-    elif method == "vhost":
-        ip = resolved_ip or target
-        req = urllib.request.Request(
-            f"{scheme}://{ip}/",
-            headers={"User-Agent": "Elwand/1.0",
-                     "Host": f"{word}.{target}"})
-    else:
-        req = urllib.request.Request(
-            f"{scheme}://{word}.{target}/",
-            headers={"User-Agent": "Elwand/1.0"})
-    ssl_ctx = ssl.create_default_context()
-    ssl_ctx.check_hostname = False
-    ssl_ctx.verify_mode = ssl.CERT_NONE
-    try:
-        resp = urllib.request.urlopen(req, timeout=5, context=ssl_ctx)
-        body = resp.read(10240)
-        status = resp.status
-    except urllib.request.HTTPError as e:
-        body = e.read(10240)
-        status = e.code
-    except Exception:
-        status = None
-    from src.tools.fuzz.engine import SHOW_CODES as ENGINE_CODES
     show_codes = ENGINE_CODES - set(skip_codes)
-    wildcard_hit = status is not None and status in show_codes
-    if wildcard_hit and hide_size:
-        lo, hi = hide_size
-        if lo <= len(body) <= hi:
-            wildcard_hit = False
-    if wildcard_hit:
-        return (
-            f"WILDCARD DETECTED — random {method} request responded with "
-            f"status {status}, {len(body)} bytes. "
-            f"Server may have a catch-all response. Fuzzing aborted. "
-            f"Adjust skip_codes or hide_size filter if the wildcard response "
-            f"is expected."
-        )
 
     from src.machines import domain_db
     import re as _re
@@ -3467,6 +3439,7 @@ def _fuzz_start(args, ctx=None):
             domain_db.save_subdomain(target, f"{word}.{target}", "vhost")
         else:
             domain_db.save_subdomain(target, f"{word}.{target}", "dns")
+
     engine = FuzzEngine(
         target=target,
         wordlist_path=wl_path,
@@ -3478,13 +3451,41 @@ def _fuzz_start(args, ctx=None):
         on_found=_on_found,
         scheme=scheme,
         hide_size_range=hide_size,
+        impersonate=impersonate,
+        follow_redirects=follow_redirects,
+        http_method=http_method,
+        dns_only=dns_only,
     )
+    detected, info = engine.check_wildcard()
+    if detected:
+        if dns_only:
+            addresses = ", ".join(info.get("addresses") or []) or "(none)"
+            return (
+                f"WILDCARD DNS DETECTED — a random {method} name resolved to "
+                f"{addresses}. The target may have a DNS wildcard. Fuzzing "
+                f"aborted."
+            )
+        return (
+            f"WILDCARD DETECTED — a random {method} request responded with "
+            f"status {info.get('status')}, {info.get('length', 0)} bytes. "
+            f"Server may have a catch-all response. Fuzzing aborted. "
+            f"Adjust skip_codes or hide_size filter if the wildcard response "
+            f"is expected."
+        )
     engine.start()
     try:
         ctx._fuzz_engine = engine
     except Exception:
         pass
-    return f"Fuzzing ({method}) started against {target} with {wordlist}. Results will be saved to directories and subdomains. Use check_fuzz_results to retrieve them."
+    redirects = "follow" if follow_redirects else "off"
+    browser = "curl_cffi/chrome" if engine._impersonate else "urllib"
+    extra = " DNS-only" if dns_only else ""
+    return (
+        f"Fuzzing ({method}) started against {target} with {wordlist}. "
+        f"HTTP method {http_method}, redirects {redirects}, browser {browser}"
+        f"{extra}. Results will be saved to directories and subdomains. "
+        f"Use check_fuzz_results to retrieve them."
+    )
 
 
 @register("listener")

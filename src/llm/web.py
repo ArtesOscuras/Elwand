@@ -5,6 +5,7 @@ import urllib3
 from html.parser import HTMLParser
 
 from src.llm.mcp import call as _mcp_call
+from src.tools.http import CHROME_UA as _CHROME_UA
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -15,21 +16,6 @@ DEFAULT_TIMEOUT = 30
 _EXA_MCP = "https://mcp.exa.ai/mcp"
 _EXA_TOOL = "web_search_exa"
 
-# Keep the User-Agent aligned with the version curl_cffi impersonates: the
-# impersonation sets sec-ch-ua/Client Hints but (in the installed version) does
-# not send a UA by itself, so an explicit and matching UA is required. Deriving
-# it from DEFAULT_CHROME keeps both in sync when curl_cffi is upgraded.
-try:
-    from curl_cffi.requests.impersonate import DEFAULT_CHROME as _DEFAULT_CHROME
-    _CHROME_VERSION = _DEFAULT_CHROME.split("_")[0].replace("chrome", "") or "136"
-except Exception:
-    _CHROME_VERSION = "136"
-
-_CHROME_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    f"Chrome/{_CHROME_VERSION}.0.0.0 Safari/537.36"
-)
 _ELWAND_UA = "opencode/Elwand"
 
 _DDG_URL = "https://lite.duckduckgo.com/lite/"

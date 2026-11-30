@@ -1,18 +1,14 @@
 from src.gui import fonts, windowing, theme
 import os
-import random
 import re
 import socket
-import string
 import threading
 import tkinter as tk
-import urllib.request
-import ssl
 from tkinter import ttk
 from urllib.parse import urlparse
 
 from src.tools.fuzz import FuzzEngine
-from src.tools.fuzz.engine import ALL_CODES
+from src.tools.fuzz.engine import ALL_CODES, HTTP_METHODS
 from src.machines import store
 from src.machines import machine_db
 from src.machines import domain_db
@@ -71,9 +67,13 @@ class FuzzDialog(tk.Toplevel):
         self._dir_url_template = None
         self._vhost_results = []
         self._dns_results = []
+        self._http_method_var = tk.StringVar(value="GET")
+        self._follow_redirects_var = tk.BooleanVar(value=False)
+        self._impersonate_var = tk.BooleanVar(value=True)
+        self._dns_only_var = tk.BooleanVar(value=False)
 
         self.title("Fuzz")
-        windowing.size_dialog(self, 800, 700)
+        windowing.size_dialog(self, 800, 760)
         self.configure(bg=BG)
 
         self.transient(parent)
@@ -108,6 +108,36 @@ class FuzzDialog(tk.Toplevel):
         self._build_buttons()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _add_options(self, tab, row, dns=False):
+        if not dns:
+            tk.Label(
+                tab, text="Method", font=fonts.view_font_bold(11),
+                fg=FG, bg=BG,
+            ).grid(row=row, column=0, sticky="w", padx=15, pady=(10, 0))
+            menu = tk.OptionMenu(tab, self._http_method_var, *HTTP_METHODS)
+            menu.config(
+                bg=theme.PANEL, fg=theme.FG,
+                activebackground=theme.BTN_HOVER, activeforeground=theme.FG,
+                highlightthickness=0, bd=0, font=fonts.view_font(11))
+            menu["menu"].config(
+                bg=theme.PANEL, fg=theme.FG,
+                activebackground=theme.BTN_HOVER, activeforeground=theme.FG,
+                font=fonts.view_font(10))
+            menu.grid(row=row, column=1, sticky="w", padx=15, pady=(10, 0))
+            row += 1
+        toggles = tk.Frame(tab, bg=BG)
+        toggles.grid(row=row, column=1, sticky="w", padx=15, pady=(10, 0))
+        theme.Toggle(toggles, "Follow redirects",
+                     variable=self._follow_redirects_var).pack(
+            side=tk.LEFT, padx=(0, 8))
+        theme.Toggle(toggles, "Simulate browser (curl_cffi)",
+                     variable=self._impersonate_var).pack(side=tk.LEFT)
+        row += 1
+        if dns:
+            theme.Toggle(tab, "DNS only (resolve, no HTTP)",
+                         variable=self._dns_only_var).grid(
+                row=row, column=1, sticky="w", padx=15, pady=(10, 0))
 
     def _build_directory_tab(self):
         tab = self._tab_dir
@@ -177,6 +207,7 @@ class FuzzDialog(tk.Toplevel):
         theme.Toggle(tab, "Wildcard detection",
                      variable=self._wildcard_dir_var).grid(
             row=row + 1, column=1, sticky="w", padx=15, pady=(10, 0))
+        self._add_options(tab, row + 2)
 
     def _on_target_change(self, value):
         """Fill the URL, using the target's known http/https protocol."""
@@ -327,6 +358,7 @@ class FuzzDialog(tk.Toplevel):
         theme.Toggle(tab, "Wildcard detection",
                      variable=self._wildcard_vhost_var).grid(
             row=6, column=1, sticky="w", padx=15, pady=(10, 0))
+        self._add_options(tab, 7)
 
     def _build_dns_tab(self):
         tab = self._tab_dns
@@ -374,6 +406,7 @@ class FuzzDialog(tk.Toplevel):
         theme.Toggle(tab, "Wildcard detection",
                      variable=self._wildcard_dns_var).grid(
             row=6, column=1, sticky="w", padx=15, pady=(10, 0))
+        self._add_options(tab, 7, dns=True)
 
     def _build_output_section(self):
         tk.Label(
@@ -452,164 +485,134 @@ class FuzzDialog(tk.Toplevel):
             self._output_text.see(tk.END)
         self._output_text.configure(state=tk.DISABLED)
 
-    def _check_wildcard(self, method, target_val, url_template, target_ip,
-                        show_codes, hide_size_range):
-        word = ''.join(random.choices(string.ascii_lowercase, k=10))
-        if method == "directory":
-            url = url_template.replace("FUZZ", word)
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Elwand/1.0"})
-        elif method == "vhost":
-            ip = target_ip or target_val
-            req = urllib.request.Request(
-                f"http://{ip}/",
-                headers={"User-Agent": "Elwand/1.0",
-                         "Host": f"{word}.{target_val}"})
-        else:
-            req = urllib.request.Request(
-                f"http://{word}.{target_val}/",
-                headers={"User-Agent": "Elwand/1.0"})
-
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+    @staticmethod
+    def _worker_count(var):
         try:
-            resp = urllib.request.urlopen(req, timeout=5, context=ctx)
-            body = resp.read(10240)
-            status = resp.status
-        except urllib.request.HTTPError as e:
-            body = e.read(10240)
-            status = e.code
-        except Exception:
-            return False, None, None
-
-        detected = True
-        if show_codes and status not in show_codes:
-            detected = False
-        if hide_size_range:
-            lo, hi = hide_size_range
-            if lo <= len(body) <= hi:
-                detected = False
-        return detected, status, len(body)
+            return int(var.get())
+        except (TypeError, ValueError):
+            return 20
 
     def _start(self):
+        if self._engine:
+            self._engine.stop()
+            self._engine = None
         tab = self._notebook.index(self._notebook.select())
-
         if tab == 0:
             target = self._target_dir.selected()
             wordlist = self._wl_dir.selected()
             if not target or not wordlist:
                 return
             target_type, target_val, target_label, target_ip = target
-            try:
-                workers = int(self._thread_dir_var.get())
-            except ValueError:
-                workers = 20
+            workers = self._worker_count(self._thread_dir_var)
             url_template = self._url_var.get()
             self._dir_url_template = url_template
             self._dir_results = []
             show_codes = self._parse_codes(self._filter_dir_var.get()) or None
             hide_size = self._parse_range(self._range_dir_var.get())
-
-            self._write_output(f"\n[*] Starting directory fuzz: url={url_template} wordlist={os.path.basename(wordlist)} threads={workers} codes={show_codes}\n", "info")
-            if self._wildcard_dir_var.get():
-                self._write_output("[*] Checking wildcard...\n", "info")
-                hit, status, size = self._check_wildcard(
-                    "directory", target_val, url_template, target_ip,
-                    show_codes, hide_size)
-                if hit:
-                    self._write_output(
-                        f"[!] WILDCARD DETECTED — random path responded "
-                        f"with status {status}, {size} bytes. "
-                        f"Adjust show_codes or hide_size_range filters. "
-                        f"Fuzzing aborted.\n", "error")
-                    return
-                self._write_output(
-                    f"[*] Wildcard test passed (status {status}, {size} bytes).\n",
-                    "info")
-            self._engine = FuzzEngine(
-                target=target_val, wordlist_path=wordlist, method="directory",
-                url_template=url_template, on_result=self._write_output,
-                workers=workers, on_progress=self._on_progress,
-                on_found=self._on_found, show_codes=show_codes,
-                hide_size_range=hide_size,
-            )
-        elif tab == 1:
+            self._write_output(
+                f"\n[*] Starting directory fuzz: url={url_template} "
+                f"wordlist={os.path.basename(wordlist)} threads={workers} "
+                f"method={self._http_method_var.get()} "
+                f"redirects={'on' if self._follow_redirects_var.get() else 'off'} "
+                f"browser={'curl_cffi' if self._impersonate_var.get() else 'urllib'}\n",
+                "info")
+            self._engine = self._start_engine(
+                "directory", target_val, wordlist, workers, url_template,
+                target_ip, show_codes, hide_size,
+                self._wildcard_dir_var.get(), "path", target)
+            return
+        if tab == 1:
             target = self._target_vhost.selected()
             wordlist = self._wl_vhost.selected()
             if not target or not wordlist:
                 return
             target_type, target_val, target_label, target_ip = target
-            try:
-                workers = int(self._thread_vhost_var.get())
-            except ValueError:
-                workers = 20
-
+            workers = self._worker_count(self._thread_vhost_var)
             ip = target_ip if target_type == "machine" and target_ip else target_val
             self._vhost_results = []
             show_codes = self._parse_codes(self._filter_vhost_var.get()) or None
             hide_size = self._parse_range(self._range_vhost_var.get())
+            self._write_output(
+                f"\n[*] Starting vhost fuzz: target={target_label} "
+                f"wordlist={os.path.basename(wordlist)} threads={workers} "
+                f"method={self._http_method_var.get()} "
+                f"redirects={'on' if self._follow_redirects_var.get() else 'off'} "
+                f"browser={'curl_cffi' if self._impersonate_var.get() else 'urllib'}\n",
+                "info")
+            self._engine = self._start_engine(
+                "vhost", target_val, wordlist, workers, None, ip,
+                show_codes, hide_size, self._wildcard_vhost_var.get(), "vhost",
+                target)
+            return
+        target = self._target_dns.selected()
+        wordlist = self._wl_dns.selected()
+        if not target or not wordlist:
+            return
+        target_type, target_val, target_label, target_ip = target
+        workers = self._worker_count(self._thread_dns_var)
+        self._dns_results = []
+        show_codes = self._parse_codes(self._filter_dns_var.get()) or None
+        hide_size = self._parse_range(self._range_dns_var.get())
+        self._write_output(
+            f"\n[*] Starting dns fuzz: target={target_label} "
+            f"wordlist={os.path.basename(wordlist)} threads={workers} "
+            f"dns_only={'on' if self._dns_only_var.get() else 'off'} "
+            f"redirects={'on' if self._follow_redirects_var.get() else 'off'} "
+            f"browser={'curl_cffi' if self._impersonate_var.get() else 'urllib'}\n",
+            "info")
+        self._engine = self._start_engine(
+            "dns", target_val, wordlist, workers, None, None,
+            show_codes, hide_size, self._wildcard_dns_var.get(), "subdomain",
+            target)
 
-            self._write_output(f"\n[*] Starting vhost fuzz: target={target_label} wordlist={os.path.basename(wordlist)} threads={workers} codes={show_codes}\n", "info")
-            if self._wildcard_vhost_var.get():
-                self._write_output("[*] Checking wildcard...\n", "info")
-                hit, status, size = self._check_wildcard(
-                    "vhost", target_val, None, ip, show_codes, hide_size)
-                if hit:
-                    self._write_output(
-                        f"[!] WILDCARD DETECTED — random vhost responded "
-                        f"with status {status}, {size} bytes. "
-                        f"Adjust show_codes or hide_size_range filters. "
-                        f"Fuzzing aborted.\n", "error")
-                    return
+    def _start_engine(self, method, target_val, wordlist, workers,
+                      url_template, target_ip, show_codes, hide_size,
+                      wildcard, label, target_info):
+        dns_only = method == "dns" and self._dns_only_var.get()
+        verb = "GET" if method == "dns" else self._http_method_var.get()
+        engine = FuzzEngine(
+            target=target_val, wordlist_path=wordlist, method=method,
+            target_ip=target_ip, url_template=url_template,
+            on_result=self._write_output, workers=workers,
+            on_progress=self._on_progress,
+            on_found=lambda word, display: self._on_found_for(
+                method, target_info, word, display),
+            show_codes=show_codes, hide_size_range=hide_size,
+            impersonate=self._impersonate_var.get(),
+            follow_redirects=self._follow_redirects_var.get(),
+            http_method=verb,
+            dns_only=dns_only,
+        )
+        if wildcard:
+            self._write_output("[*] Checking wildcard...\n", "info")
+            hit, info = engine.check_wildcard()
+            if info.get("error"):
                 self._write_output(
-                    f"[*] Wildcard test passed (status {status}, {size} bytes).\n",
-                    "info")
-            self._engine = FuzzEngine(
-                target=target_val, wordlist_path=wordlist, method="vhost",
-                target_ip=ip, on_result=self._write_output, workers=workers,
-                on_progress=self._on_progress,
-                on_found=self._on_found, show_codes=show_codes,
-                hide_size_range=hide_size,
-            )
-        else:
-            target = self._target_dns.selected()
-            wordlist = self._wl_dns.selected()
-            if not target or not wordlist:
-                return
-            target_type, target_val, target_label, target_ip = target
-            try:
-                workers = int(self._thread_dns_var.get())
-            except ValueError:
-                workers = 20
-
-            self._dns_results = []
-            show_codes = self._parse_codes(self._filter_dns_var.get()) or None
-            hide_size = self._parse_range(self._range_dns_var.get())
-
-            self._write_output(f"\n[*] Starting dns fuzz: target={target_label} wordlist={os.path.basename(wordlist)} threads={workers} codes={show_codes}\n", "info")
-            if self._wildcard_dns_var.get():
-                self._write_output("[*] Checking wildcard...\n", "info")
-                hit, status, size = self._check_wildcard(
-                    "dns", target_val, None, None, show_codes, hide_size)
-                if hit:
+                    f"[*] Wildcard test skipped: {info['error']}\n", "info")
+            elif hit:
+                if dns_only:
+                    addrs = ", ".join(info.get("addresses") or []) or "(none)"
                     self._write_output(
-                        f"[!] WILDCARD DETECTED — random subdomain responded "
-                        f"with status {status}, {size} bytes. "
-                        f"Adjust show_codes or hide_size_range filters. "
-                        f"Fuzzing aborted.\n", "error")
-                    return
+                        f"[!] WILDCARD DNS DETECTED — a random DNS name "
+                        f"resolved to {addrs}. Fuzzing aborted.\n", "error")
+                else:
+                    self._write_output(
+                        f"[!] WILDCARD DETECTED — a random {label} responded "
+                        f"with status {info.get('status')}, "
+                        f"{info.get('length', 0)} bytes. Adjust show codes "
+                        f"or hide size range filters. Fuzzing aborted.\n",
+                        "error")
+                return None
+            elif dns_only:
                 self._write_output(
-                    f"[*] Wildcard test passed (status {status}, {size} bytes).\n",
-                    "info")
-            self._engine = FuzzEngine(
-                target=target_val, wordlist_path=wordlist, method="dns",
-                on_result=self._write_output, workers=workers,
-                on_progress=self._on_progress,
-                on_found=self._on_found, show_codes=show_codes,
-                hide_size_range=hide_size,
-            )
-        self._engine.start()
+                    "[*] Wildcard test passed (no DNS answer for a random "
+                    "name).\n", "info")
+            else:
+                self._write_output(
+                    f"[*] Wildcard test passed (status {info.get('status')}, "
+                    f"{info.get('length', 0)} bytes).\n", "info")
+        engine.start()
+        return engine
 
     def _stop(self):
         if self._engine:
@@ -623,20 +626,17 @@ class FuzzDialog(tk.Toplevel):
             text=f"  {done}/{total}  found: {found}"
         ) if self.winfo_exists() else None)
 
-    def _on_found(self, word, display):
-        tab = self._notebook.index(self._notebook.select())
-        if tab == 0:
+    def _on_found_for(self, method, target_info, word, display):
+        if method == "directory":
             if self._dir_url_template:
                 full_url = self._dir_url_template.replace("FUZZ", word)
                 self._dir_results.append((display, full_url))
-        elif tab == 1:
-            target = self._target_vhost.selected()
-            if target:
-                self._vhost_results.append((word, target))
+        elif method == "vhost":
+            if target_info:
+                self._vhost_results.append((word, target_info))
         else:
-            target = self._target_dns.selected()
-            if target:
-                self._dns_results.append((word, target))
+            if target_info:
+                self._dns_results.append((word, target_info))
 
     def _on_tab_changed(self, event):
         for btn in self._save_buttons:
