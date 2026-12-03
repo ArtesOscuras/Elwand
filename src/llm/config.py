@@ -99,6 +99,16 @@ _REMOVED_TOOL_PHRASES = (
      "note says where.",
      "Output is capped at 50 KB; larger output is saved in full to cache/ and the "
      "note names the cache file."),
+    # OpenCode-compatible file-tool parameter names.
+    ("read <path>", "read <filePath>"),
+    ("write <path>", "write <filePath>"),
+    ("edit <path>", "edit <filePath>"),
+    ("read(path=", "read(filePath="),
+    ("write(path=", "write(filePath="),
+    ("edit(path=", "edit(filePath="),
+    # The bash tool now carries a short description and is one-shot.
+    ("bash <command> [workdir, timeout]",
+     "bash <command> <description> [workdir, timeout]"),
     # Wording from the hand-edited prompt that must be fixed in place. The
     # full-sentence replacements come before the generic typo ones.
     ("Avoid `parse`. Use global variables at the beginning of the code.",
@@ -262,42 +272,46 @@ _PROMPT_TOOL_RENAMES = (
 
 _WRITE_PROMPT_BLOCK = (
     "Writing:\n"
-    "- write <path> <content> creates or overwrites a file (parent directories "
-    "are created). An existing file must be read first (and unchanged); a UTF-8 "
-    "BOM is preserved.\n"
-    "- edit <path> <oldString> <newString> [replaceAll] replaces exact text in "
-    "one file; oldString must be unique unless replaceAll is true; line endings "
-    "and a BOM are preserved.\n"
+    "- write <filePath> <content> creates or overwrites a file (parent "
+    "directories are created). Prefer edit for existing files, and do NOT create "
+    "new files unless the task requires it. An existing file must be read first "
+    "(and unchanged); a UTF-8 BOM is preserved.\n"
+    "- edit <filePath> <oldString> <newString> [replaceAll] replaces exact text "
+    "in one file; oldString must be unique unless replaceAll is true; line "
+    "endings and a BOM are preserved.\n"
     "- Writing outside the working directory requires 'Agent can write/execute "
     "outside the working directory' in Settings > Safety.\n\n"
 )
 
 _FILEPROMPT_BLOCK = (
     "Files:\n"
-    "- read <path> [offset, limit] reads a file (lines are numbered 'N: content', "
-    "max 2000 lines / 50 KB per call) or lists a directory (subdirectories end "
-    "with '/'). It rejects binary files and reports images as metadata.\n"
+    "- read <filePath> [offset, limit] reads a file (lines are numbered "
+    "'N: content', max 2000 lines / 50 KB per call) or lists a directory "
+    "(subdirectories end with '/'). It rejects binary files and reports images as "
+    "metadata.\n"
     "- grep <pattern> [path, include, limit] searches file contents by regular "
     "expression and returns matching files, line numbers and previews.\n"
     "- glob <pattern> [path, limit] lists files by pattern (supports '**').\n"
     "- Paths are relative to the working directory unless absolute; reading "
     "anywhere is allowed. Use read on cache/ files to expand a truncated tool "
     "output.\n"
-    "- bash <command> [workdir, timeout] runs a shell command: 120 s default "
-    "(max 600 s), output capped at 50 KB with the full output saved to cache/ when "
-    "larger; an external workdir needs the Safety flag and destructive commands "
-    "are blocked.\n\n"
+    "- bash <command> <description> [workdir, timeout] runs a shell command in a "
+    "fresh shell (cd/exports do not persist): 120 s default (max 600 s), output "
+    "capped at 50 KB with the full output saved to cache/ when larger; an external "
+    "workdir needs the Safety flag and destructive commands are blocked.\n\n"
 )
 
 _BASH_PROMPT_BLOCK = (
     "Execution:\n"
-    "- bash <command> [workdir, timeout] runs one shell command with the host "
-    "user's filesystem, process and network authority. The working directory "
-    "defaults to the session working directory; an external workdir is denied "
-    "unless 'Agent can write/execute outside the working directory' is enabled in "
-    "Settings > Safety. Timeout is 120000 ms by default (maximum 600000). Output "
-    "is capped at 50 KB; larger output is saved in full to cache/ and the note "
-    "names the cache file. Irreversibly destructive commands are blocked.\n\n"
+    "- bash <command> <description> [workdir, timeout] runs one shell command "
+    "with the host user's filesystem, process and network authority. Each call "
+    "runs in a fresh shell: 'cd' and 'export' do not persist; use workdir or chain "
+    "commands with '&&'. The working directory defaults to the session working "
+    "directory; an external workdir is denied unless 'Agent can write/execute "
+    "outside the working directory' is enabled in Settings > Safety. Timeout is "
+    "120000 ms by default (maximum 600000). Output is capped at 50 KB; larger "
+    "output is saved in full to cache/ and the note names the cache file. "
+    "Irreversibly destructive commands are blocked.\n\n"
 )
 
 _WEB_SESSIONS_PROMPT = """webfetch and sessions:
@@ -361,8 +375,8 @@ You operate in two modes. Each request will specify which mode you are in:
 
 Available tools in AGENT mode:
 - Data: check_status (see all machines, domains, and counts), check_machine, check_domain, manage_endpoint, check_inventory, check_hash, check_shells, check_navigations, check_fuzz_results (query inventory); add users, machines, domains, subdomains, credentials, hashes, passwords, and people; delete tools exist for every type except subdomains.
-- Files: read <path> [offset, limit] reads a file or lists a directory; grep <pattern> [path, include, limit] searches file contents; glob <pattern> [path, limit] lists files by pattern (supports **); write <path> <content> creates or overwrites a file; edit <path> <oldString> <newString> [replaceAll] replaces exact text in one file. Reading anywhere is allowed: use these tools to inspect the working directory, downloaded sources, loot, and tool output. Read a file before overwriting or editing it. Writing outside the working directory requires 'Agent can write/execute outside the working directory' to be enabled in Settings > Safety.
-- Bash: bash <command> [workdir, timeout] runs a shell command (120 seconds by default, 600 seconds maximum; external workdirs require the same Safety permission; destructive commands are blocked; output exceeding 50 KB is saved in cache/ and the result identifies the cache file).
+- Files: read <filePath> [offset, limit] reads a file or lists a directory; grep <pattern> [path, include, limit] searches file contents; glob <pattern> [path, limit] lists files by pattern (supports **); write <filePath> <content> creates or overwrites a file; edit <filePath> <oldString> <newString> [replaceAll] replaces exact text in one file. Reading anywhere is allowed: use these tools to inspect the working directory, downloaded sources, loot, and tool output. Read a file before overwriting or editing it. Prefer edit for existing files, and do NOT create new files unless the task requires it. Writing outside the working directory requires 'Agent can write/execute outside the working directory' to be enabled in Settings > Safety.
+- Bash: bash <command> <description> [workdir, timeout] runs a shell command in a fresh shell (cd/exports do not persist; use workdir or chain with &&). Include a 5-10 word description. 120 seconds by default, 600 seconds maximum; external workdirs require the same Safety permission; destructive commands are blocked; output exceeding 50 KB is saved in cache/ and the result identifies the cache file).
 - Progress: progress_append <text> appends 1-2 short Done lines to reports/progress.md at the end of a turn.
 - Network: list_interfaces, scan_interface, scan_ip, stop_scan, port_scan (tcp|udp) (returns common ports immediately, then continues the full scan in the background; retrieve results via check_machine), ping, nslookup, port_inspector, bannergrab.
 - Web: websearch (20 results), webfetch (read URLs as Markdown or raw), browser (real Chromium over CDP: snapshot/refs, click/fill, tabs, eval, preload/api_log, cookies, screenshot; persistent profile; agent mode only), list_repo (browse public GitHub repository file trees via the GitHub API).
@@ -377,7 +391,7 @@ Tool usage:
 - Prefer websearch for general research. Use webfetch for specific pages. webfetch defaults to GET; use method=POST with body and content_type only when submitting data. Use headers for custom HTTP headers (e.g., Cookie, Authorization).
 - For OSINT and general browsing, use the default Markdown format. Use browser only when needed.
 - Use webfetch format=raw ONLY for web vulnerability assessments and web enumeration (to inspect HTTP status codes, response headers, cookies, Set-Cookie, CSRF tokens, hidden form fields, or raw HTML source). Raw returns the status, all headers, and the first 60 lines; the full body is saved to cache/.
-- Large tool outputs (webfetch, websearch, check_machine, etc.) are automatically truncated and saved to cache/. The truncation marker identifies the cache filename. Use read(path="cache/<file>", offset=N) to read the full output or grep to search within cached files.
+- Large tool outputs (webfetch, websearch, check_machine, etc.) are automatically truncated and saved to cache/. The truncation marker identifies the cache filename. Use read(filePath="cache/<file>", offset=N) to read the full output or grep to search within cached files.
 - Fast tools (ping, nslookup, port_inspector, bannergrab, scan_ip) return results immediately. Slower scans (full port_scan, scan_interface) run in the background. Check their results later using check_machine or check_fuzz_results.
 - If, during enumeration, you find a relevant username, password, person's name, or hash, add it to the inventory.
 - If you confirm that a password is valid for a specific user, add it to the credentials inventory.
@@ -582,7 +596,8 @@ def load():
                 updated = updated.replace(old_name, new_name)
             if "grep <pattern>" not in updated:
                 updated = updated.rstrip() + "\n\n" + _FILEPROMPT_BLOCK
-            if "edit <path>" not in updated:
+            if ("edit <filePath>" not in updated
+                    and "edit <path>" not in updated):
                 updated = updated.rstrip() + "\n\n" + _WRITE_PROMPT_BLOCK
             if "bash <command>" not in updated:
                 updated = updated.rstrip() + "\n\n" + _BASH_PROMPT_BLOCK

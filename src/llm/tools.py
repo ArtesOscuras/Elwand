@@ -12,25 +12,30 @@ TOOLS = [
             "description": (
                 "Execute one shell command string. It runs with the host user's "
                 "filesystem, process and network authority; use it for tooling that "
-                "has no dedicated Elwand tool. The working directory defaults to the "
-                "session working directory; relative 'workdir' values resolve from it. "
-                "An external workdir is denied unless 'Agent can write/execute outside "
-                "the working directory' is enabled in Settings > Safety. Commands that "
-                "are irreversibly destructive are blocked. Timeout in milliseconds "
-                "(default 120000, maximum 600000). Output over 50 KB is saved in full "
-                "to cache/ and the result gives you the cache filename to read or grep. "
-                "HTTP(S) requests made by curl, wget or Python (requests, urllib, httpx, "
-                "aiohttp, curl_cffi) and literal URLs in the command/output are recorded "
-                "automatically in the inventory (host always; path when visible)."
+                "has no dedicated Elwand tool. Each call runs in a fresh shell: 'cd', "
+                "'export' and other environment changes do not persist between calls; "
+                "use 'workdir' or chain commands with '&&'. Always include a clear 5-10 "
+                "word description of what the command does. The working directory "
+                "defaults to the session working directory; relative 'workdir' values "
+                "resolve from it. An external workdir is denied unless 'Agent can "
+                "write/execute outside the working directory' is enabled in Settings > "
+                "Safety. Commands that are irreversibly destructive are blocked. Timeout "
+                "in milliseconds (default 120000, maximum 600000). Output over 50 KB is "
+                "saved in full to cache/ and the result gives you the cache filename to "
+                "read or grep. HTTP(S) requests made by curl, wget or Python (requests, "
+                "urllib, httpx, aiohttp, curl_cffi) and literal URLs in the "
+                "command/output are recorded automatically in the inventory (host "
+                "always; path when visible)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command string to execute"},
+                    "description": {"type": "string", "description": "Clear, concise description of what this command does in 5-10 words, e.g. 'Lists files in current directory' or 'Shows working tree status'."},
                     "workdir": {"type": "string", "description": "Working directory (default: the session working directory; relative paths resolve from it)"},
                     "timeout": {"type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)"},
                 },
-                "required": ["command"],
+                "required": ["command", "description"],
             },
         },
     },
@@ -51,11 +56,11 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File or directory path"},
+                    "filePath": {"type": "string", "description": "File or directory path (absolute, or relative to the working directory)"},
                     "offset": {"type": "integer", "description": "Line (or directory entry) to start from, 1-indexed (default 1)"},
                     "limit": {"type": "integer", "description": "Maximum lines/entries to return (default and max 2000)"},
                 },
-                "required": ["path"],
+                "required": ["filePath"],
             },
         },
     },
@@ -107,6 +112,8 @@ TOOLS = [
             "name": "write",
             "description": (
                 "Write content to a file (creates it and any missing parent directories). "
+                "Prefer edit for existing files, and do NOT create new files unless the "
+                "task requires it; do not create documentation/README files proactively. "
                 "Relative paths resolve from the working directory; absolute paths inside "
                 "it are accepted. Writing outside the working directory is denied unless "
                 "'Agent can write/execute outside the working directory' is enabled in "
@@ -117,10 +124,10 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path to write"},
+                    "filePath": {"type": "string", "description": "File path to write (absolute, or relative to the working directory)"},
                     "content": {"type": "string", "description": "Content to write to the file"},
                 },
-                "required": ["path", "content"],
+                "required": ["filePath", "content"],
             },
         },
     },
@@ -140,12 +147,12 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path to edit"},
+                    "filePath": {"type": "string", "description": "File path to edit (absolute, or relative to the working directory)"},
                     "oldString": {"type": "string", "description": "Exact text to replace"},
                     "newString": {"type": "string", "description": "Replacement text, which must differ from oldString"},
                     "replaceAll": {"type": "boolean", "description": "Replace all exact occurrences of oldString (default false)"},
                 },
-                "required": ["path", "oldString", "newString"],
+                "required": ["filePath", "oldString", "newString"],
             },
         },
     },
@@ -1064,7 +1071,7 @@ def _bound_tool_output(output, tool_name):
     head = line_limit // 2
     tail = max(0, line_limit // 2 - 1)
     marker = (f"\n... output truncated ({len(lines)} lines, {byte_len} bytes). "
-              f"To read the rest: read(path=\"cache/{filename}\", offset=N)\n")
+              f"To read the rest: read(filePath=\"cache/{filename}\", offset=N)\n")
     preview = "\n".join(lines[:head])
     if tail > 0 and len(lines) > head:
         preview += marker + "\n".join(lines[-tail:])
@@ -1288,7 +1295,7 @@ def _bash(args, ctx=None):
             head, tail = b"", b""
         note = (f"... output truncated ({_human_size(total)}, {lines} lines). "
                 f"Full output saved to cache/{cache_name}; use "
-                f"read(path=\"cache/{cache_name}\", offset=N) or "
+                f"read(filePath=\"cache/{cache_name}\", offset=N) or "
                 f"grep(pattern=..., path=\"cache/{cache_name}\") to inspect it.")
         text = (head.decode("utf-8", errors="replace") + "\n\n" + note + "\n\n"
                 + tail.decode("utf-8", errors="replace"))
@@ -1309,7 +1316,7 @@ def _bash(args, ctx=None):
 @register("read")
 def _read(args, ctx=None):
     """Read a file (paged, numbered) or list a directory (OpenCode-style)."""
-    raw = str(args.get("path", "") or "").strip()
+    raw = str(args.get("filePath") or args.get("path") or "").strip()
     if not raw:
         return "Missing path."
     try:
@@ -1474,7 +1481,7 @@ def _diff_preview(old, new):
 
 @register("write")
 def _write(args, ctx=None):
-    raw = str(args.get("path", "") or "").strip()
+    raw = str(args.get("filePath") or args.get("path") or "").strip()
     if not raw:
         return "Missing path."
     content = args.get("content", "")
@@ -1519,7 +1526,7 @@ def _write(args, ctx=None):
 
 @register("edit")
 def _edit(args, ctx=None):
-    raw = str(args.get("path", "") or "").strip()
+    raw = str(args.get("filePath") or args.get("path") or "").strip()
     if not raw:
         return "Missing path."
     old = args.get("oldString", args.get("old_string", ""))
@@ -2993,7 +3000,7 @@ def _webfetch(args, ctx=None):
             pass
         lines.append(preview)
         lines.append(f"\n... output truncated ({len(body_lines)} lines, {byte_len} bytes). "
-                     f"To read the rest: read(path=\"cache/{filename}\", offset=N)")
+                     f"To read the rest: read(filePath=\"cache/{filename}\", offset=N)")
         result = "\n".join(lines)
         _record_webfetch_result(url, final_url, status, method,
                                 headers=headers, session=session,
