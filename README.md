@@ -18,6 +18,7 @@ Elwand is a Python-based penetration-testing workbench that combines a graphical
 - **Cracking and wordlists** — Hashcat integration for background cracking and DICMA for generating wordlists and rules.
 - **Navigations and reporting** — structured browser navigation recording, Markdown reports and Python proof-of-concept scripts with an editor and runner.
 - **AI assistance** — Consultor mode for read-only analysis and Agent mode with tool calling over Elwand's inventory and operations. Works with opencode, Ollama and other OpenAI-compatible providers.
+- **Android companion** — a native app connects to Elwand over HTTPS (Tailscale recommended) to chat with the agent, follow tool output live, manage work sessions and toggle skills from a phone.
 - **Local-first data** — no external database server is required; session data is stored under `~/.local/share/elwand/`.
 
 ## Requirements
@@ -68,6 +69,7 @@ Set `ELWAND_HOME` to use a different runtime root.
 
 - [INSTALL.md](INSTALL.md) — installation and usage manual
 - [AGENTS.md](AGENTS.md) — architecture and development notes
+- [Elwand-mobile](https://github.com/ArtesOscuras/Elwand-mobile) — native Android app: build, pairing and Tailscale setup
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — bundled third-party components and licenses
 
 ## Third-Party Components

@@ -1,3 +1,5 @@
+import socket
+import time
 import tkinter as tk
 from tkinter import ttk
 from src.gui import fonts, windowing
@@ -51,6 +53,12 @@ class SettingsDialog(tk.Toplevel):
         self._tab_console = tk.Frame(self._nb, bg=BG)
         self._nb.add(self._tab_console, text="  Console  ")
         self._build_console_tab(self._tab_console)
+
+        self._mobile_poll_id = None
+        self._mobile_expires = 0.0
+        self._tab_mobile = tk.Frame(self._nb, bg=BG)
+        self._nb.add(self._tab_mobile, text="  Mobile  ")
+        self._build_mobile_tab(self._tab_mobile)
 
         self._nb.select(0)
 
@@ -324,6 +332,349 @@ class SettingsDialog(tk.Toplevel):
         _app_settings.set("browser_headless", not current)
         _app_settings.save()
         self._refresh_headless_toggle()
+
+    # ─── Mobile Tab ──────────────────────────────────────────
+
+    def _mobile_text_button(self, parent, text, command):
+        btn = tk.Label(parent, text=f"  {text}  ", bg="#222222", fg=FG,
+                       font=fonts.view_font(10), padx=6, pady=3, cursor="")
+        btn.bind("<Button-1>", lambda e: command())
+        btn.bind("<Enter>", lambda e: btn.config(bg="#333333"))
+        btn.bind("<Leave>", lambda e: btn.config(bg="#222222"))
+        return btn
+
+    def _mobile_bind_button(self, parent, text, host):
+        btn = tk.Label(parent, text=f" {text} ", bg="#222222", fg=FG_DIM,
+                       font=fonts.view_font(10), padx=6, pady=3, cursor="")
+        btn.bind("<Button-1>", lambda e, h=host: self._mobile_set_bind(h))
+        return btn
+
+    def _build_mobile_tab(self, parent):
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(4, weight=1)
+
+        tk.Label(parent, text="Mobile access",
+                 font=fonts.view_font_bold(11), fg=FG, bg=BG,
+                 ).grid(row=0, column=0, sticky="w", padx=15, pady=(10, 5))
+
+        panel = tk.Frame(parent, bg=BG_WIDGET)
+        panel.grid(row=1, column=0, sticky="ew", padx=15, pady=(0, 8))
+        panel.columnconfigure(0, weight=1)
+
+        head = tk.Frame(panel, bg=BG_WIDGET)
+        head.grid(row=0, column=0, sticky="ew", padx=15, pady=(10, 2))
+        head.columnconfigure(0, weight=1)
+        tk.Label(head, text="Remote API server", font=fonts.view_font(11),
+                 fg=FG, bg=BG_WIDGET).grid(row=0, column=0, sticky="w")
+        self._mobile_toggle = tk.Label(head, text="", bg=BG_WIDGET,
+                                       font=fonts.view_font_bold(11),
+                                       cursor="", padx=8, pady=2)
+        self._mobile_toggle.grid(row=0, column=1, sticky="e")
+        self._mobile_toggle.bind("<Button-1>",
+                                 lambda e: self._mobile_toggle_server())
+
+        self._mobile_status = tk.Label(panel, text="", anchor="w",
+                                       font=fonts.view_font(10),
+                                       fg=FG_DIM, bg=BG_WIDGET)
+        self._mobile_status.grid(row=1, column=0, sticky="ew", padx=15,
+                                 pady=(0, 6))
+
+        row = tk.Frame(panel, bg=BG_WIDGET)
+        row.grid(row=2, column=0, sticky="w", padx=15, pady=(0, 4))
+        tk.Label(row, text="Bind:", font=fonts.view_font(10),
+                 fg=FG_DIM, bg=BG_WIDGET).pack(side=tk.LEFT)
+        self._mobile_bind_loop = self._mobile_bind_button(
+            row, "Loopback", "127.0.0.1")
+        self._mobile_bind_all = self._mobile_bind_button(
+            row, "All interfaces", "0.0.0.0")
+        self._mobile_bind_loop.pack(side=tk.LEFT, padx=(8, 0))
+        self._mobile_bind_all.pack(side=tk.LEFT, padx=(6, 0))
+        tk.Label(row, text="Port:", font=fonts.view_font(10),
+                 fg=FG_DIM, bg=BG_WIDGET).pack(side=tk.LEFT, padx=(16, 4))
+        self._mobile_port_entry = tk.Entry(
+            row, width=7, bg=BG_WIDGET, fg=FG, insertbackground=FG,
+            font=fonts.view_font(10), relief=tk.FLAT, bd=0,
+            highlightthickness=1, highlightbackground="#333333",
+            highlightcolor="#555555")
+        self._mobile_port_entry.pack(side=tk.LEFT)
+        self._mobile_port_entry.bind(
+            "<Return>", lambda e: self._mobile_apply_port())
+        self._mobile_text_button(row, "Apply",
+                                 self._mobile_apply_port).pack(
+                                     side=tk.LEFT, padx=(6, 0))
+
+        self._mobile_url = tk.Label(panel, text="", anchor="w", justify="left",
+                                    font=fonts.view_font(10), fg=FG,
+                                    bg=BG_WIDGET)
+        self._mobile_url.grid(row=3, column=0, sticky="ew", padx=15,
+                              pady=(2, 2))
+        self._mobile_ts = tk.Label(panel, text="", anchor="w", justify="left",
+                                   font=fonts.view_font(10), fg=FG_DIM,
+                                   bg=BG_WIDGET)
+        self._mobile_ts.grid(row=4, column=0, sticky="ew", padx=15,
+                             pady=(0, 10))
+
+        pair = tk.Frame(parent, bg=BG_WIDGET)
+        pair.grid(row=2, column=0, sticky="ew", padx=15, pady=(0, 8))
+        pair.columnconfigure(0, weight=1)
+        head = tk.Frame(pair, bg=BG_WIDGET)
+        head.grid(row=0, column=0, sticky="ew", padx=15, pady=(10, 2))
+        head.columnconfigure(0, weight=1)
+        tk.Label(head, text="Pairing code", font=fonts.view_font(11),
+                 fg=FG, bg=BG_WIDGET).grid(row=0, column=0, sticky="w")
+        self._mobile_text_button(head, "Generate",
+                                 self._mobile_generate_code).grid(
+                                     row=0, column=1, sticky="e")
+        self._mobile_code = tk.Label(pair, text="", anchor="w",
+                                     font=fonts.view_font_bold(17),
+                                     fg=SUCCESS, bg=BG_WIDGET)
+        self._mobile_code.grid(row=1, column=0, sticky="w", padx=15,
+                               pady=(2, 0))
+        self._mobile_code_info = tk.Label(
+            pair, text="Generate a one-time code, then enter it in the app.",
+            anchor="w", justify="left", font=fonts.view_font(10),
+            fg=FG_DIM, bg=BG_WIDGET)
+        self._mobile_code_info.grid(row=2, column=0, sticky="ew", padx=15,
+                                    pady=(0, 10))
+
+        tok = tk.Frame(parent, bg=BG_WIDGET)
+        tok.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 8))
+        tok.columnconfigure(0, weight=1)
+        head = tk.Frame(tok, bg=BG_WIDGET)
+        head.grid(row=0, column=0, sticky="ew", padx=15, pady=(10, 4))
+        head.columnconfigure(0, weight=1)
+        tk.Label(head, text="Access token", font=fonts.view_font(11),
+                 fg=FG, bg=BG_WIDGET).grid(row=0, column=0, sticky="w")
+        self._mobile_show_token = False
+        self._mobile_show_btn = self._mobile_text_button(
+            head, "Show", self._mobile_toggle_token)
+        self._mobile_show_btn.grid(row=0, column=1, sticky="e")
+        self._mobile_text_button(head, "Copy", self._mobile_copy_token).grid(
+            row=0, column=2, sticky="e", padx=(6, 0))
+        self._mobile_text_button(head, "Regenerate",
+                                 self._mobile_regenerate_token).grid(
+                                     row=0, column=3, sticky="e", padx=(6, 0))
+
+        self._mobile_token_entry = tk.Entry(
+            tok, bg=BG_WIDGET, fg=FG, readonlybackground=BG_WIDGET,
+            insertbackground=FG, font=fonts.view_font(10), relief=tk.FLAT,
+            bd=0, highlightthickness=1, highlightbackground="#333333",
+            highlightcolor="#333333", show="•")
+        self._mobile_token_entry.grid(row=1, column=0, sticky="ew",
+                                      padx=15, pady=(0, 10))
+        self._mobile_token_entry.configure(state="readonly")
+
+        self._mobile_note = tk.Label(
+            parent, text="", anchor="w", justify="left",
+            font=fonts.view_font(10), fg=FG_DIM, bg=BG)
+        self._mobile_note.grid(row=4, column=0, sticky="new", padx=15,
+                               pady=(0, 4))
+
+        help_text = (
+            "Install the Elwand app on Android and enter the URL and the "
+            "one-time pairing code.\n\n"
+            "Tailscale (recommended): install Tailscale on this computer and "
+            "the phone with the same account, then run\n"
+            "    tailscale serve --bg http://127.0.0.1:8787\n"
+            "and use the https://<machine>.<tailnet>.ts.net URL in the app. "
+            "No ports are opened; the API binds to loopback only."
+        )
+        tk.Label(parent, text=help_text, anchor="w", justify="left",
+                 font=fonts.view_font(10), fg=FG_DIM, bg=BG,
+                 wraplength=760).grid(row=5, column=0, sticky="ew", padx=15,
+                                      pady=(0, 10))
+
+        self._mobile_tailscale = {}
+        try:
+            self._mobile_tailscale = self.master._remote_tailscale()
+        except Exception:
+            pass
+        self._mobile_refresh()
+        self._mobile_tick()
+
+    def _mobile_token_value(self):
+        try:
+            return self.master._remote_status_info().get("token") or ""
+        except Exception:
+            return ""
+
+    def _mobile_refresh(self):
+        try:
+            info = self.master._remote_status_info()
+        except Exception as e:
+            self._mobile_note.config(text=str(e), fg=ERR)
+            return
+        running = bool(info.get("running"))
+        host = info.get("host") or "127.0.0.1"
+        port = info.get("port") or 8787
+        self._mobile_toggle.config(
+            text="  ON  " if running else " OFF ",
+            fg=SUCCESS if running else FG_DIM)
+        clients = info.get("clients") or 0
+        state = "Listening" if running else "Stopped"
+        extra = f"  ·  {clients} client(s)" if running else ""
+        self._mobile_status.config(
+            text=f"{state} on {host}:{port}{extra}",
+            fg=SUCCESS if running else FG_DIM)
+        for btn, value in ((self._mobile_bind_loop, "127.0.0.1"),
+                           (self._mobile_bind_all, "0.0.0.0")):
+            selected = host == value
+            btn.config(bg="#2d6cdf" if selected else "#222222",
+                       fg=FG if selected else FG_DIM)
+        if self.focus_get() is not self._mobile_port_entry:
+            current = self._mobile_port_entry.get()
+            if current != str(port):
+                self._mobile_port_entry.delete(0, tk.END)
+                self._mobile_port_entry.insert(0, str(port))
+        if host == "0.0.0.0":
+            lan = self._mobile_lan_ip()
+            url = f"http://{lan}:{port}" if lan else f"http://<this-host>:{port}"
+            self._mobile_url.config(text=f"LAN URL: {url}")
+        else:
+            self._mobile_url.config(text=f"Local URL: http://127.0.0.1:{port}")
+        ts = self._mobile_tailscale or {}
+        if ts.get("url"):
+            self._mobile_ts.config(
+                text=(f"Tailscale: {ts['url']}  (after "
+                      f"`tailscale serve --bg http://127.0.0.1:{port}`)"),
+                fg=INFO)
+        elif ts.get("installed"):
+            self._mobile_ts.config(
+                text="Tailscale is installed but not connected (run `tailscale up`).",
+                fg=FG_DIM)
+        else:
+            self._mobile_ts.config(
+                text="Tailscale not detected on this computer.", fg=FG_DIM)
+        token = info.get("token") or ""
+        current = self._mobile_token_entry.get()
+        if current != token:
+            self._mobile_token_entry.configure(state="normal")
+            self._mobile_token_entry.delete(0, tk.END)
+            self._mobile_token_entry.insert(0, token)
+            self._mobile_token_entry.configure(state="readonly")
+
+    @staticmethod
+    def _mobile_lan_ip():
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.connect(("8.8.8.8", 80))
+                return sock.getsockname()[0]
+            finally:
+                sock.close()
+        except OSError:
+            return ""
+
+    def _mobile_note_error(self, message, error=False):
+        self._mobile_note.config(text=str(message or ""),
+                                 fg=ERR if error else SUCCESS)
+
+    def _mobile_toggle_server(self):
+        try:
+            running = bool(self.master._remote_status_info().get("running"))
+            ok, err = self.master._remote_set_enabled(not running)
+        except Exception as e:
+            ok, err = False, str(e)
+        self._mobile_note_error(err if not ok else
+                                ("Remote API started." if not running
+                                 else "Remote API stopped."), not ok)
+        self._mobile_refresh()
+
+    def _mobile_set_bind(self, host):
+        try:
+            ok, err = self.master._remote_set_host(host)
+        except Exception as e:
+            ok, err = False, str(e)
+        self._mobile_note_error(err if not ok else "Bind address updated.",
+                                not ok)
+        self._mobile_refresh()
+
+    def _mobile_apply_port(self):
+        try:
+            port = int(self._mobile_port_entry.get().strip())
+        except ValueError:
+            self._mobile_note_error("Invalid port.", True)
+            return
+        try:
+            ok, err = self.master._remote_set_port(port)
+        except Exception as e:
+            ok, err = False, str(e)
+        self._mobile_note_error(err if not ok else "Port updated.", not ok)
+        self._mobile_refresh()
+
+    def _mobile_generate_code(self):
+        try:
+            code, expires_at = self.master._remote_new_pairing_code()
+        except Exception as e:
+            self._mobile_note_error(str(e), True)
+            return
+        self._mobile_expires = expires_at
+        self._mobile_code.config(text=code)
+        self._mobile_note_error("Pairing code generated.")
+        self._mobile_refresh()
+
+    def _mobile_tick(self):
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        if self._mobile_expires:
+            remaining = int(self._mobile_expires - time.time())
+            if remaining > 0:
+                self._mobile_code_info.config(
+                    text=(f"One-time code. Expires in "
+                          f"{remaining // 60}:{remaining % 60:02d}. Enter it "
+                          f"in the app together with the URL above."))
+            else:
+                self._mobile_expires = 0
+                self._mobile_code.config(text="")
+                self._mobile_code_info.config(
+                    text="Code expired. Generate a new one.")
+        self._mobile_refresh()
+        try:
+            self._mobile_poll_id = self.after(1000, self._mobile_tick)
+        except Exception:
+            self._mobile_poll_id = None
+
+    def _mobile_toggle_token(self):
+        self._mobile_show_token = not self._mobile_show_token
+        self._mobile_token_entry.configure(
+            show="" if self._mobile_show_token else "•")
+        self._mobile_show_btn.config(
+            text="  Hide  " if self._mobile_show_token else "  Show  ")
+
+    def _mobile_copy_token(self):
+        token = self._mobile_token_value()
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(token)
+            self._mobile_note_error("Token copied to the clipboard.")
+        except tk.TclError:
+            self._mobile_note_error("Could not copy the token.", True)
+
+    def _mobile_regenerate_token(self):
+        try:
+            self.master._remote_regenerate_token()
+        except Exception as e:
+            self._mobile_note_error(str(e), True)
+            return
+        self._mobile_expires = 0
+        self._mobile_code.config(text="")
+        self._mobile_code_info.config(
+            text="Token regenerated. Previously paired devices must pair again.")
+        self._mobile_note_error("Token regenerated.")
+        self._mobile_refresh()
+
+    def destroy(self):
+        poll = getattr(self, "_mobile_poll_id", None)
+        if poll:
+            try:
+                self.after_cancel(poll)
+            except Exception:
+                pass
+            self._mobile_poll_id = None
+        super().destroy()
 
     def _build_console_tab(self, parent):
         parent.columnconfigure(0, weight=1)

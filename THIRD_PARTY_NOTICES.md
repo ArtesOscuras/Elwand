@@ -33,3 +33,12 @@ is available from the Elwand repository or from the maintainer on request.
 
 Python dependencies declared in `pyproject.toml` retain their own licenses.
 Refer to each package's metadata for details.
+
+## Android client (Elwand-mobile)
+
+The optional Android app is built from the sources in the separate
+[Elwand-mobile](https://github.com/ArtesOscuras/Elwand-mobile) repository and is
+not part of the Python wheel. It uses AndroidX/Jetpack Compose, Kotlin, OkHttp,
+`kotlinx.serialization` and Markwon, distributed under the Apache License 2.0.
+The APK is not distributed with the Python package; build it from source with
+the Gradle wrapper.

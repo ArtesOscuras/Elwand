@@ -475,7 +475,10 @@ class LLMClient:
                 "dicma_generate_passwords, dicma_generate_rules. All other mutation, "
                 "scanning, and attack tools are disabled — do NOT attempt to call them."
             )})
-        result.extend(messages)
+        for m in messages:
+            if isinstance(m, dict) and "_elwand_mode" in m:
+                m = {k: v for k, v in m.items() if k != "_elwand_mode"}
+            result.append(m)
         return result
 
     def chat(self, messages, model=None, stream=False, **kwargs):
@@ -613,7 +616,7 @@ class LLMClient:
                 parts.append(delta.content)
         return "".join(parts)
 
-    def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None, on_text=None, stop_event=None, on_warning=None, allowed_tools=None, on_flush=None):
+    def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None, on_text=None, stop_event=None, on_warning=None, allowed_tools=None, on_flush=None, on_tool_start=None):
         from src.llm.tools import TOOLS as _TOOLS, execute as _execute
 
         self._ensure_client()
@@ -746,12 +749,22 @@ class LLMClient:
                             args = json.loads(tc["arguments"])
                         except Exception:
                             pass
-                        if allowed_tools is None or tc["name"] in allowed_tools:
+                        allowed = (allowed_tools is None
+                                   or tc["name"] in allowed_tools)
+                        if allowed and on_tool_start:
+                            try:
+                                on_tool_start(tc["name"], args, tc["id"])
+                            except Exception:
+                                pass
+                        if allowed:
                             result = _execute(tc["name"], args, tool_context)
                         else:
                             result = f"Tool '{tc['name']}' is not available in consultor mode (read-only tools only)."
                         if on_tool:
-                            on_tool(tc["name"], args, result)
+                            try:
+                                on_tool(tc["name"], args, result, tc["id"])
+                            except TypeError:
+                                on_tool(tc["name"], args, result)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tc["id"],

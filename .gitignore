@@ -52,3 +52,7 @@ big-pickle.md
 # RT2800 driver build artifacts (runtime binary lives in src/data/rt2800)
 src/data/rt2800/source/port/build/
 src/data/rt2800/source/port/rt2800d
+
+# Android build artifacts (the client lives in the Elwand-mobile repository)
+*.apk
+*.aab

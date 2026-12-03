@@ -765,7 +765,146 @@ User preferences are persisted to `~/.local/share/elwand/settings.json`.
 * `load()` / `save()` — read/write JSON with thread-safe I/O.
 * `get(key, default)` / `set(key, value)` — access in-memory dict, thread-safe.
 * Settings are loaded once at startup (`App.__init__`) and saved on every font/zoom change and on graceful shutdown (`_on_close`).
-* Keys in use: `console_font_size`, `view_scale`, `console_markdown`, `recurrent_prompt` (`{enabled, text}`), `skills` (**per-skill enabled map**, e.g. `{"web/web-surface": true}`; missing = disabled), `agent_default_shell_access`, `agent_write_exec_outside`, `record_bash_http`, `browser_headless`, and the `ui_scale`/`dpi` overrides read by `windowing`.
+* Keys in use: `console_font_size`, `view_scale`, `console_markdown`, `recurrent_prompt` (`{enabled, text}`), `skills` (**per-skill enabled map**, e.g. `{"web/web-surface": true}`; missing = disabled), `agent_default_shell_access`, `agent_write_exec_outside`, `record_bash_http`, `browser_headless`, `remote_enabled`, `remote_port`, `remote_bind`, `remote_token`, and the `ui_scale`/`dpi` overrides read by `windowing`.
+
+---
+
+## Remote Mobile Client (HTTP API + Android APK)
+
+Elwand exposes a small **HTTP + SSE** API so the bundled Android app can drive the
+agent from a phone on another network. The GUI still owns the agent loop; the
+server only marshals work onto the Tk main thread. No new Python dependency is
+needed (stdlib `http.server`).
+
+**Layout**
+
+* `src/api/events.py` — `EventHub`: bounded ring buffer, monotonic `seq`,
+  `publish()` / `wait(since, timeout)` (thread-safe).
+* `src/api/auth.py` — `new_token()`, `PairingCodes` (8 chars, one-time, 5 min) and
+  `RateLimiter`.
+* `src/api/server.py` — `RemoteServer` + `ThreadingHTTPServer`, routes, SSE and auth.
+* `src/gui/remote.py` — `RemoteBackend` (App adapter) and `tailscale_info()`.
+* `src/gui/dialogs/settings.py` — **Mobile** tab (enable/stop, bind, port, URL,
+  pairing code, token show/copy/regenerate, Tailscale hint).
+* The native Android client lives in the separate **Elwand-mobile** repository
+  (`https://github.com/ArtesOscuras/Elwand-mobile`); `src/api` here is its server.
+
+**Lifecycle / settings**
+
+* Disabled by default. `remote_enabled`, `remote_port` (8787),
+  `remote_bind` (`127.0.0.1`) and `remote_token` live in `settings.json`.
+* `App.__init__` creates the hub and starts the server when `remote_enabled`;
+  `_on_close` stops it. The Mobile tab can start/stop it and change bind/port
+  live (the server is restarted on bind/port changes).
+* Bind loopback by default and publish with
+  `tailscale serve --bg http://127.0.0.1:8787` (recommended: HTTPS, no open
+  ports). `0.0.0.0` is available for a trusted LAN or a direct tailnet IP.
+* Auth: `Authorization: Bearer <remote_token>` (or `X-Elwand-Token`);
+  `?token=` is accepted only on `/events` for browser testing. Constant-time
+  compare; auth failures are rate-limited. The token grants **full agent
+  control** (bash included).
+* Pairing: `POST /api/v1/pair {code}` returns the token. Codes are one-time,
+  expire after 5 minutes and are rate-limited; `ping` and `pair` are the only
+  unauthenticated routes.
+
+**Endpoints** (all under `/api/v1`)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/ping` | health, version, protocol |
+| POST | `/pair` | redeem one-time code → token |
+| GET | `/status` | running, queue, context %, provider/model, session, `last_seq` |
+| GET/POST | `/sessions` | list / create (and activate) |
+| PATCH/DELETE | `/sessions/{id}` | rename / delete (`?force=1` for the active one) |
+| POST | `/sessions/{id}/activate` | switch session |
+| GET | `/skills` | categories + per-skill state |
+| PUT | `/skills/{key}` | enable/disable a skill (key URL-encoded, e.g. `web%2Fbrowser`) |
+| GET | `/chat/history?limit=` | structured history (messages + tool calls/results) |
+| POST | `/chat` | submit `{text, mode}` (`agent`/`consultor`; 202, queues while a turn runs) |
+| POST | `/chat/stop` | interrupt the current turn |
+| POST | `/chat/compact` | force the manual context compaction (202; 409 while a turn runs or one is in progress) |
+| GET | `/events?since=N` | SSE stream |
+
+**SSE events**: `hello`, `status`, `turn_start`, `user_message`,
+`assistant_delta`, `tool_start`, `tool_result`, `turn_end`, `turn_stopped`,
+`turn_error`, `warning`, `queue`, `sessions_changed`, `session_activated`,
+`skills_changed`, `compaction_start`, `compaction_end`, `reset`, plus `: ping`
+comments every 15 s.
+
+* Every event has a monotonic `id` (seq). Reconnect with `since=<last id>`.
+* `reset {last_seq, restarted}`: `restarted=true` means the cursor is **ahead**
+  of the hub head (the server restarted while the client was offline) → replay
+  the new buffer from 0 and keep the chat. Otherwise the client fell behind the
+  ring buffer → reload persisted history.
+* SSE responses use `Connection: close`; handlers check the server stop flag
+  every second so a restart is prompt.
+* **Keep-alive:** `_dispatch` consumes `Content-Length` bytes up front. Handlers
+  that do not parse the body would otherwise leave `{}` in the socket and the
+  next pooled request would be read as `{}` → `501 Unsupported method`.
+
+**App integration (small hooks)**
+
+* `chat_with_tools(..., on_tool_start=None)`; `on_tool_start(name, args, call_id)`
+  fires **before** execution and `on_tool(name, args, result, call_id)` after
+  (the 4th arg is backward-compatible via a `TypeError` fallback).
+* `App._make_stream_emitter` publishes `assistant_delta`; `_make_tool_start` /
+  `_make_tool_logger` publish `tool_start` / `tool_result` (with `display`,
+  `tokens` and `duration_ms`). Both `_agent_ask` and `_consultor_ask` publish
+  turn events (`turn_start.mode` is `agent`/`consultor`), `queue` and `status`.
+* `_remote_prompt(text, mode)` mirrors the prompt as a user block (blue for
+  agent, orange for consultor) and calls `_agent_ask` / `_consultor_ask`.
+* `_remote_compact()` runs the manual compaction for the phone: it refuses while
+  a turn is running or one is already in progress, sets `_remote_compacting`
+  (reported as `compacting` in `/status`, and `submit` answers 409 while set),
+  publishes `compaction_start`, runs `_compact_if_needed(force=True)` plus
+  `_save_session()` in a worker and publishes `compaction_end {ok, error}`.
+* Assistant messages store `_elwand_mode` (`agent`/`consultor`) in
+  `_llm_messages`; `serialize_messages` persists it, `LLMClient._messages` strips
+  it before the provider request, and the history endpoint returns it as
+  `mode`. Older messages without the marker are reported as `agent`.
+* `_remote_create_session`, `_remote_rename_session`,
+  `_remote_regenerate_token`, `_remote_new_pairing_code`,
+  `_remote_set_host`/`_remote_set_port`.
+* Session/skill actions publish `sessions_changed` / `session_activated` /
+  `skills_changed`; status reads `_llm_running`, `_prompt_queue`,
+  `_last_token_pct` and `_total_api_tokens`.
+* History comes from `session.json` (atomic writes) so the worker mutating
+  `_llm_messages` never races; system/context/compaction messages are filtered,
+  the recurrent-prompt suffix is stripped from user messages and tool names are
+  mapped by `tool_call_id`.
+* Tk-bound operations use `RemoteBackend._call` (`_safe_after` + timeout, 15 s
+  default, 30 s for session switch/delete); a timeout returns 503.
+
+**Android app**
+
+The native Android client (Kotlin + Compose, protocol 2) lives in the separate
+**Elwand-mobile** repository: <https://github.com/ArtesOscuras/Elwand-mobile>.
+It is not part of this tree, the wheel or the sdist; this repository only owns
+the HTTP + SSE API described above. Build/install instructions, the client
+design notes and the endpoint summary are in that repository's README/AGENTS.
+
+**Security**
+
+* Treat the token as RCE-equivalent for the host user. Never expose plain HTTP
+  on the public internet; use Tailscale Serve/Cloudflare Tunnel/reverse proxy
+  with TLS and keep the API on loopback when possible.
+* Rotate the token to revoke every paired device. Pairing codes are one-time,
+  5 min, rate-limited. Request bodies are capped at 1 MB; no CORS.
+* Remote prompts are mirrored in the desktop console (transparency). The app
+  keeps the token in app-private storage; `allowBackup=false`.
+
+**Testing**
+
+* `/tmp` scripts: `test_remote_api` (routes/auth/pairing/SSE replay),
+  `test_remote_keepalive`, `test_remote_restart`, `test_remote_auth`,
+  `test_remote_modes` (agent + consultor events/history), `test_remote_app` (real App
+  backend + simulated turn), `test_remote_delete_active`, `test_remote_dialog`
+  (Mobile tab start/stop/token rotation).
+* Emulator (API 34): `http://10.0.2.2:8787` reaches the host; verified pairing,
+  chat streaming, tool cards (expand args/output), session CRUD, skill toggles,
+  reconnect and the restarted-server replay.
+* A physical phone can be connected with `adb` and pointed at the Tailscale
+  HTTPS URL; Tailscale itself requires the user's tailnet.
 
 ---
 
@@ -1324,10 +1463,11 @@ When the stream ends with `finish_reason == "tool_calls"`, it appends the assist
 **Method signature:**
 
 ```python
-def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None, on_text=None, stop_event=None, on_warning=None, allowed_tools=None, on_flush=None):
+def chat_with_tools(self, messages, on_tool=None, model=None, tool_context=None, on_text=None, stop_event=None, on_warning=None, allowed_tools=None, on_flush=None, on_tool_start=None):
 ```
 
-- `on_tool(name, args, result)` — callback invoked after each tool execution (used for console logging).
+- `on_tool_start(name, args, call_id)` — callback invoked **before** a tool executes (used by the mobile client to show it running).
+- `on_tool(name, args, result, call_id)` — callback invoked after each tool execution (console logging and `tool_result` SSE events).
 - `on_text(text)` — callback invoked with each text delta (used for live streaming display).
 - `on_flush()` — callback invoked at the end of each stream (flushes any buffered line; resets the `▣` first-line marker).
 - `stop_event` — `threading.Event` to cancel the loop cleanly (checked per chunk).
@@ -1428,12 +1568,12 @@ Tools are defined as a list of OpenAI function-calling schemas in the `TOOLS` va
 
 | Tool | Description |
 |---|---|
-| `read` | Read a file or directory. Files: 1-based `N: content` lines, max 2000 lines / 50 KB per call, lines clipped at 2000 chars, `offset`/`limit` paging, binary rejected, images reported as MIME/size (no attachment), invalid UTF-8 is an error. Directories: one entry per line, subdirectories end with `/`, paginated. Relative paths resolve from the working directory; absolute paths anywhere are allowed (read is allowed outside). Marks the file in the generic read registry (and in the POC/report registries when applicable). |
+| `read` | Read a file or directory (`filePath`, optional `offset`/`limit`). Files: 1-based `N: content` lines, max 2000 lines / 50 KB per call, lines clipped at 2000 chars, `offset`/`limit` paging, binary rejected, images reported as MIME/size (no attachment), invalid UTF-8 is an error. Directories: one entry per line, subdirectories end with `/`, paginated. Relative paths resolve from the working directory; absolute paths anywhere are allowed (read is allowed outside). Marks the file in the generic read registry (and in the POC/report registries when applicable). |
 | `grep` | Regex content search (`pattern`, optional `path`, `include` file glob, `limit` max 100). Returns matching file paths, line numbers and bounded previews; binary files skipped. |
 | `glob` | Files by glob pattern (`*`, `?`, `**`) under `path`; absolute results, `limit` max 100. |
-| `write` | Create or overwrite a file (`path`, `content`), creating parent directories. An existing file MUST be read with `read` first and unchanged. Preserves an existing UTF-8 BOM and writes atomically (temp + `os.replace`, keeping the mode). Returns `Created/Wrote file successfully: <path>`. Outside the working directory it is denied unless `agent_write_exec_outside` is enabled (Settings > Safety). |
-| `edit` | Exact replacement in one file (`path`, `oldString`, `newString`, `replaceAll`). The file must exist and MUST be read first and unchanged; `oldString` must be non-empty and unique unless `replaceAll` is true; identical strings are rejected. Converts the replacement to the file's line endings, preserves BOM, writes atomically. Returns `Edited file successfully: <path>`, the replacement count and a diff preview. Same outside-directory policy as `write`. |
-| `bash` | Execute one shell command (`command`, optional `workdir`, `timeout` in ms). cwd defaults to the working directory; relative `workdir` values resolve from it; an external workdir requires `agent_write_exec_outside` (Settings > Safety). Timeout 120000 ms default, 600000 max. The model sees up to 50 KB (32 KB head + 16 KB tail when truncated); larger output is saved in full to `cache/` and the note names the cache file so the model can `read` or `grep` it. Irreversibly destructive commands (`rm -rf /`, fork bomb, `mkfs`, `dd` to a disk) are blocked. Absolute external path arguments produce advisory warnings. HTTP(S) requests made with curl/wget or Python (`requests`, `urllib`, `httpx`, `aiohttp`, `curl_cffi`) and literal URLs in the command/output are captured into the surface (`record_bash_http`, default ON). |
+| `write` | Create or overwrite a file (`filePath`, `content`), creating parent directories. Prefer `edit` for existing files and do not create new files unless the task requires it. An existing file MUST be read with `read` first and unchanged. Preserves an existing UTF-8 BOM and writes atomically (temp + `os.replace`, keeping the mode). Returns `Created/Wrote file successfully: <path>`. Outside the working directory it is denied unless `agent_write_exec_outside` is enabled (Settings > Safety). |
+| `edit` | Exact replacement in one file (`filePath`, `oldString`, `newString`, `replaceAll`). The file must exist and MUST be read first and unchanged; `oldString` must be non-empty and unique unless `replaceAll` is true; identical strings are rejected. Converts the replacement to the file's line endings, preserves BOM, writes atomically. Returns `Edited file successfully: <path>`, the replacement count and a diff preview. Same outside-directory policy as `write`. |
+| `bash` | Execute one shell command (`command`, `description`, optional `workdir`, `timeout` in ms); each call is a fresh shell (cd/exports do not persist). cwd defaults to the working directory; relative `workdir` values resolve from it; an external workdir requires `agent_write_exec_outside` (Settings > Safety). Timeout 120000 ms default, 600000 max. The model sees up to 50 KB (32 KB head + 16 KB tail when truncated); larger output is saved in full to `cache/` and the note names the cache file so the model can `read` or `grep` it. Irreversibly destructive commands (`rm -rf /`, fork bomb, `mkfs`, `dd` to a disk) are blocked. Absolute external path arguments produce advisory warnings. HTTP(S) requests made with curl/wget or Python (`requests`, `urllib`, `httpx`, `aiohttp`, `curl_cffi`) and literal URLs in the command/output are captured into the surface (`record_bash_http`, default ON). |
 | `progress_append` | Append 1-2 short Done lines to `workingdirectory/reports/progress.md` (`text`); caps at two lines (~300 chars each), rejects empty/Goal/Next lines, creates the file with `# Progress` when missing, and never rewrites existing entries. Hidden from the console tool log; allowed in consultor. |
 
 Implementation (`src/llm/filesearch.py` for read/grep/glob; `src/llm/tools.py` for write/edit):
@@ -1581,7 +1721,7 @@ Reports are markdown documents (`.md`) that record findings. They are stored in 
 - `delete all` preserves the `reports/` directory (reports are user findings, not transient operational data), so the report read marks are kept too.
 
 **Agent tools:**
-- Reports are created/overwritten with `write(path="reports/<file>.md", content)` and edited with `edit`; existing files must be read first. Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
+- Reports are created/overwritten with `write(filePath="reports/<file>.md", content)` and edited with `edit`; existing files must be read first. Rules in the system prompt: only generate a report when requested by the user; markdown usage recommended.
 Read tracking: `read` records the file in `_file_reads` and, when the path is inside `reports/`, in `_report_reads`; `write`/`edit` require a matching read for existing files (a changed mtime asks for a re-read) and mark the file after writing. Manual `ReportDialog` edits change the mtime, so the agent must re-read before writing/editing. Reports are listed in `check_inventory` and `check_status` alongside POCs.
 
 **Findings (`reports/findings.md`):**
@@ -1675,7 +1815,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - Checks two thresholds: byte limit and line limit
 - Per-tool byte limits in `TOOL_BYTE_LIMITS`; per-tool line limits in `TOOL_LINE_LIMITS`
 - If output exceeds limits, full content is saved to `<session>/workingdirectory/cache/` and a truncated preview is returned
-- The truncation marker includes the exact `read(path="cache/<file>", offset=N)` call to expand
+- The truncation marker includes the exact `read(filePath="cache/<file>", offset=N)` call to expand
 - Preview format: first half of lines (head) + truncation marker + last half of lines (tail)
 
 **Current Tool Limits:**
@@ -1698,7 +1838,7 @@ The summarizer receives the current cache file listing (with associated URLs whe
 - Directory: `<session>/workingdirectory/cache/` (created lazily)
 - Files named `tool_{timestamp}_{tool_name}.txt`
 - Cleaned on `reset` command or `delete cache`
-- Tools: `glob` to list (`glob(pattern="cache/*")`), `read(path="cache/<file>", offset=1)` to read, or `grep(pattern="...", path="cache")` to search cached files. Use `delete cache` to remove.
+- Tools: `glob` to list (`glob(pattern="cache/*")`), `read(filePath="cache/<file>", offset=1)` to read, or `grep(pattern="...", path="cache")` to search cached files. Use `delete cache` to remove.
 
 **Webfetch HTML Cleaning:**
 - Before HTML-to-markdown conversion, non-content elements are stripped via `_strip_html_non_content()` in `src/llm/web.py`

@@ -657,6 +657,20 @@ class App(tk.Tk):
         self._port_inspector_running = False
         self._shell_listener = None
 
+        # Remote API (mobile client). The hub is always available (cheap) so
+        # turn/tool events can be published even before the server is enabled.
+        try:
+            from src.api.events import EventHub
+            self._remote_hub = EventHub()
+        except Exception:
+            self._remote_hub = None
+        self._remote_backend = None
+        self._remote_server = None
+        self._remote_server_enabled = False
+        self._remote_turn_id = None
+        self._remote_tool_started = {}
+        self._remote_compacting = False
+
         from src.gui.views.nav import set_settings_callback as _nav_set_settings
         from src.gui.views.nav import set_zoom_callback as _nav_set_zoom_cb
         from .dialogs.settings import SettingsDialog
@@ -726,6 +740,7 @@ class App(tk.Tk):
                 f"Session restored ({len(self._llm_messages)} messages)")
 
         self._bind_global_shortcuts()
+        self._start_remote_if_enabled()
 
     def _bind_global_shortcuts(self):
         """App-wide keyboard shortcuts, registered in a single place.
@@ -4621,12 +4636,9 @@ class App(tk.Tk):
             self.console.error(f"Skill disabled: {skill['key']}")
         else:
             self.console.success(f"Skill enabled: {skill['key']}")
-        try:
-            view = self.visualizer.get_view("skills")
-            if view is not None:
-                view.refresh()
-        except Exception:
-            pass
+        self._refresh_skills_view()
+        self._remote_publish("skills_changed", {
+            "key": skill["key"], "enabled": not enabled})
 
     @staticmethod
     def _autocomplete_skill_categories(prefix):
@@ -4804,6 +4816,9 @@ class App(tk.Tk):
             return
         self._prompt_queue.append({"text": text, "mode": mode})
         self.console.info(f"Queued ({len(self._prompt_queue)} waiting).")
+        self._remote_publish("queue", {
+            "count": len(self._prompt_queue),
+            "items": [self._queue_preview(i) for i in self._prompt_queue]})
 
     def _drain_prompt_queue(self):
         """Start the next queued prompt if no turn is running."""
@@ -4812,6 +4827,9 @@ class App(tk.Tk):
         if getattr(self, "_llm_running", False) or not self._prompt_queue:
             return
         item = self._prompt_queue.pop(0)
+        self._remote_publish("queue", {
+            "count": len(self._prompt_queue),
+            "items": [self._queue_preview(i) for i in self._prompt_queue]})
         mode = item.get("mode", "agent")
         self.console.info(
             f"Running queued {mode} prompt "
@@ -4849,6 +4867,7 @@ class App(tk.Tk):
         if sub == "clear":
             count = len(self._prompt_queue)
             self._prompt_queue.clear()
+            self._remote_publish("queue", {"count": 0, "items": []})
             if count:
                 self.console.body(f"Queue cleared ({count} dropped).")
             else:
@@ -4867,6 +4886,9 @@ class App(tk.Tk):
                 self.console.error(f"No queued prompt #{index}.")
                 return True
             item = self._prompt_queue.pop(index - 1)
+            self._remote_publish("queue", {
+                "count": len(self._prompt_queue),
+                "items": [self._queue_preview(i) for i in self._prompt_queue]})
             self.console.body(f"Dropped #{index}: {self._queue_preview(item)}")
             return True
         self.console.error("Usage: queue | queue clear | queue drop <n>")
@@ -5378,6 +5400,11 @@ class App(tk.Tk):
         def _emit(delta):
             if getattr(self, '_closing', False):
                 return
+            turn_id = getattr(self, "_remote_turn_id", None)
+            if turn_id:
+                self._remote_publish(
+                    "assistant_delta",
+                    {"turn_id": turn_id, "delta": _clean(delta)})
             buf[0] += delta
             if "\n" not in buf[0]:
                 return
@@ -5428,16 +5455,47 @@ class App(tk.Tk):
             text = _one(result)
             return text[:117] + "..." if len(text) > 117 else text
 
-        def _on_tool(name, args, result):
+        def _on_tool(name, args, result, call_id=None):
             if stop is not None and stop.is_set():
                 return
             if name == "progress_append":
                 return
             display = _tool_display(name, result)
             tokens = len(result) // 4
+            turn_id = getattr(self, "_remote_turn_id", None)
+            if turn_id:
+                started = self._remote_tool_started.pop(call_id, None)
+                duration = int((time.time() - started) * 1000) if started else 0
+                self._remote_publish("tool_result", {
+                    "turn_id": turn_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "args": args,
+                    "result": result,
+                    "display": display,
+                    "tokens": tokens,
+                    "duration_ms": duration,
+                })
             self._safe_after(self.console.tool, name, args, result, display, tokens)
 
         return _on_tool
+
+    def _make_tool_start(self):
+        """Publish tool invocations before they run (mobile live view)."""
+        def _on_start(name, args, call_id=None):
+            if name == "progress_append":
+                return
+            if call_id:
+                self._remote_tool_started[call_id] = time.time()
+            turn_id = getattr(self, "_remote_turn_id", None)
+            if turn_id:
+                self._remote_publish("tool_start", {
+                    "turn_id": turn_id,
+                    "call_id": call_id,
+                    "name": name,
+                    "args": args,
+                })
+        return _on_start
 
     @staticmethod
     def _turn_notes():
@@ -5457,6 +5515,18 @@ class App(tk.Tk):
         _tool_xml_re = re.compile(r'<[^>]*DSML', re.IGNORECASE)
         def _clean(text):
             return _tool_xml_re.sub('', text)
+        turn_id = f"t{time.time_ns()}"
+        session_id = sessions.get_active_id()
+        self._remote_turn_id = turn_id
+        self._remote_tool_started = {}
+        self._remote_publish("turn_start", {
+            "turn_id": turn_id, "mode": "agent",
+            "session_id": session_id})
+        self._remote_publish("user_message", {
+            "turn_id": turn_id, "content": prompt})
+        self._remote_publish("queue", {
+            "count": len(self._prompt_queue),
+            "items": [self._queue_preview(i) for i in self._prompt_queue]})
         self._inject_context()
         notes = self._turn_notes()
         self._llm_messages.append({"role": "user",
@@ -5473,6 +5543,12 @@ class App(tk.Tk):
             _ctx_log(f"agent_ask start msgs={len(self._llm_messages)} prompt_len={len(prompt)}")
             _emit, _flush = self._make_stream_emitter("#5ba3ec", self.console.agent, clean_fn=_clean)
             client = None
+
+            def _on_warning(msg):
+                self._remote_publish("warning", {
+                    "turn_id": turn_id, "message": str(msg)})
+                self._safe_after(lambda m=msg: self.console.warning(m))
+
             try:
                 from src.llm import LLMClient
                 client = LLMClient(purpose="agent", request_id=self._llm_request_id,
@@ -5480,28 +5556,42 @@ class App(tk.Tk):
                                    project_id=self._llm_project_id)
                 self._llm_client = client
                 _on_tool = self._make_tool_logger(stop)
+                _on_tool_start = self._make_tool_start()
                 content = client.chat_with_tools(
                     self._llm_messages, on_tool=_on_tool, tool_context=self,
-                    on_text=_emit,
-                    on_warning=lambda msg: self._safe_after(
-                        lambda m=msg: self.console.warning(m)),
+                    on_text=_emit, on_tool_start=_on_tool_start,
+                    on_warning=_on_warning,
                     stop_event=stop, on_flush=_flush)
                 _flush()
                 if stop is not None and stop.is_set():
+                    self._remote_publish("turn_stopped", {"turn_id": turn_id})
                     self._safe_after(lambda: self.console.warning("Agent stopped."))
                     return
-                self._safe_after(lambda: setattr(self, '_total_api_tokens', client.last_prompt_tokens))
-                _ctx_log(f"agent_ask tokens={client.last_prompt_tokens} msgs={len(self._llm_messages)} after_stream")
+                tokens = getattr(client, "last_prompt_tokens", 0) or 0
+                self._safe_after(lambda: setattr(self, '_total_api_tokens', tokens))
+                _ctx_log(f"agent_ask tokens={tokens} msgs={len(self._llm_messages)} after_stream")
                 if content is None:
+                    self._remote_publish("turn_end", {
+                        "turn_id": turn_id, "content": "",
+                        "no_response": True, "tokens": tokens})
                     self._safe_after(lambda: self.console.info("  (no response)"))
                     return
-                self._llm_messages.append({"role": "assistant", "content": _clean(content)})
+                final = _clean(content)
+                self._llm_messages.append({
+                    "role": "assistant", "content": final,
+                    "_elwand_mode": "agent"})
+                self._remote_publish("turn_end", {
+                    "turn_id": turn_id, "content": final, "tokens": tokens,
+                    "mode": "agent"})
                 self._safe_after(lambda: self.console.writeln(""))
                 self._safe_after(self._update_mode_prompt)
+                self._safe_after(self._remote_publish_status)
                 succeeded = True
                 _ctx_log(f"agent_ask success msgs={len(self._llm_messages)} pct={self._get_context_percentage()}")
             except Exception as e:
                 _ctx_log(f"agent_ask ERROR: {e}")
+                self._remote_publish("turn_error", {
+                    "turn_id": turn_id, "message": str(e)[:800]})
                 err_str = str(e).lower()
                 if "tool_calls" in err_str or "tool_call_id" in err_str:
                     tail = self._llm_messages[-30:]
@@ -5536,6 +5626,11 @@ class App(tk.Tk):
                         pass
                 self._save_session()
                 self._llm_running = False
+                self._remote_publish("queue", {
+                    "count": len(self._prompt_queue),
+                    "items": [self._queue_preview(i) for i in self._prompt_queue]})
+                self._remote_publish_status()
+                self._remote_turn_id = None
                 self._safe_after(self._drain_prompt_queue)
         threading.Thread(target=_run, daemon=True).start()
 
@@ -5546,6 +5641,18 @@ class App(tk.Tk):
             return
         self._llm_running = True
         self._agent_stop_event = threading.Event()
+        turn_id = f"t{time.time_ns()}"
+        session_id = sessions.get_active_id()
+        self._remote_turn_id = turn_id
+        self._remote_tool_started = {}
+        self._remote_publish("turn_start", {
+            "turn_id": turn_id, "mode": "consultor",
+            "session_id": session_id})
+        self._remote_publish("user_message", {
+            "turn_id": turn_id, "content": prompt})
+        self._remote_publish("queue", {
+            "count": len(self._prompt_queue),
+            "items": [self._queue_preview(i) for i in self._prompt_queue]})
         self._inject_context()
         notes = self._turn_notes()
         self._llm_messages.append({"role": "user",
@@ -5557,9 +5664,16 @@ class App(tk.Tk):
             self.console.start_thinking()
             stop = self._agent_stop_event
             self._compact_if_needed()
+            msg_before = len(self._llm_messages)
             succeeded = False
             _emit, _flush = self._make_stream_emitter("#e6b422", self.console.consultor)
             client = None
+
+            def _on_warning(msg):
+                self._remote_publish("warning", {
+                    "turn_id": turn_id, "message": str(msg)})
+                self._safe_after(lambda m=msg: self.console.warning(m))
+
             try:
                 from src.llm import LLMClient
                 from src.llm.tools import CONSULTOR_TOOLS
@@ -5568,37 +5682,62 @@ class App(tk.Tk):
                                    project_id=self._llm_project_id)
                 self._llm_client = client
                 _on_tool = self._make_tool_logger(stop)
+                _on_tool_start = self._make_tool_start()
                 content = client.chat_with_tools(
-                    self._llm_messages, tool_context=self, allowed_tools=CONSULTOR_TOOLS,
-                    on_tool=_on_tool, on_text=_emit,
-                    on_warning=lambda msg: self._safe_after(
-                        lambda m=msg: self.console.warning(m)),
+                    self._llm_messages, tool_context=self,
+                    allowed_tools=CONSULTOR_TOOLS,
+                    on_tool=_on_tool, on_tool_start=_on_tool_start,
+                    on_text=_emit, on_warning=_on_warning,
                     stop_event=stop, on_flush=_flush)
                 _flush()
                 if stop is not None and stop.is_set():
+                    self._remote_publish("turn_stopped", {"turn_id": turn_id})
                     self._safe_after(lambda: self.console.warning("Consultor stopped."))
                     return
-                self._safe_after(lambda: setattr(self, '_total_api_tokens', client.last_prompt_tokens))
+                tokens = getattr(client, "last_prompt_tokens", 0) or 0
+                self._safe_after(lambda: setattr(self, '_total_api_tokens', tokens))
                 if content is None:
+                    self._remote_publish("turn_end", {
+                        "turn_id": turn_id, "content": "",
+                        "no_response": True, "tokens": tokens,
+                        "mode": "consultor"})
                     self._safe_after(lambda: self.console.info("  (no response)"))
                     return
-                self._llm_messages.append({"role": "assistant", "content": content})
+                self._llm_messages.append({
+                    "role": "assistant", "content": content,
+                    "_elwand_mode": "consultor"})
+                self._remote_publish("turn_end", {
+                    "turn_id": turn_id, "content": content,
+                    "tokens": tokens, "mode": "consultor"})
                 self._safe_after(lambda: self.console.writeln(""))
                 self._safe_after(self._update_mode_prompt)
+                self._safe_after(self._remote_publish_status)
                 succeeded = True
             except Exception as e:
+                self._remote_publish("turn_error", {
+                    "turn_id": turn_id, "message": str(e)[:800]})
                 self._safe_after(lambda m=str(e): self.console.error(f"Consultor error: {m}"))
+                try:
+                    self.console.after(0, self._update_mode_prompt)
+                except RuntimeError:
+                    pass
             finally:
                 self.console.stop_thinking()
                 if getattr(self, "_llm_client", None) is client:
                     self._llm_client = None
-                if not succeeded:
+                if not succeeded and not (stop is not None and stop.is_set()):
                     try:
-                        self._llm_messages.pop()
+                        safe = getattr(client, '_safe_len', msg_before)
+                        del self._llm_messages[safe:]
                     except (IndexError, AttributeError):
                         pass
                 self._save_session()
                 self._llm_running = False
+                self._remote_publish("queue", {
+                    "count": len(self._prompt_queue),
+                    "items": [self._queue_preview(i) for i in self._prompt_queue]})
+                self._remote_publish_status()
+                self._remote_turn_id = None
                 self._safe_after(self._drain_prompt_queue)
         threading.Thread(target=_run, daemon=True).start()
 
@@ -6104,6 +6243,7 @@ class App(tk.Tk):
         if self._switch_to_session(sid):
             self.console.success(f"Created and switched to session {sid}")
             self._refresh_session_view()
+            self._remote_publish("sessions_changed", {"active": sid})
         else:
             try:
                 sessions.delete(sid)
@@ -7260,6 +7400,8 @@ class App(tk.Tk):
             except Exception:
                 pass
         self._refresh_session_view()
+        self._remote_publish("sessions_changed", {
+            "active": sessions.get_active_id()})
 
     def _session_detail_delete(self, sid):
         self._delete_session(sid, force=True)
@@ -7313,6 +7455,9 @@ class App(tk.Tk):
             except Exception:
                 pass
         self._refresh_session_view()
+        self._remote_publish("sessions_changed", {
+            "active": sessions.get_active_id()})
+        self._remote_publish_status()
         return True
 
     def _session_busy(self):
@@ -7420,6 +7565,9 @@ class App(tk.Tk):
 
         self._restore_session_mode()
         self._refresh_views_after_session()
+        self._remote_publish("session_activated", {"session_id": sid})
+        self._remote_publish("sessions_changed", {"active": sid})
+        self._remote_publish_status()
         return True
 
     def _restore_session_mode(self):
@@ -7525,6 +7673,251 @@ class App(tk.Tk):
         except RuntimeError:
             pass
 
+    # ─── Remote API (mobile client) ──────────────────────────
+
+    def _remote_publish(self, event, payload=None):
+        hub = getattr(self, "_remote_hub", None)
+        if hub is None:
+            return
+        try:
+            hub.publish(event, payload if payload is not None else {})
+        except Exception:
+            pass
+
+    def _remote_publish_status(self):
+        backend = getattr(self, "_remote_backend", None)
+        if backend is None:
+            return
+        try:
+            self._remote_publish("status", backend.status())
+        except Exception:
+            pass
+
+    def _remote_token(self):
+        token = elwand_settings.get("remote_token") or ""
+        if not token:
+            from src.api.auth import new_token
+            token = new_token()
+            elwand_settings.set("remote_token", token)
+            elwand_settings.save()
+        return token
+
+    def _remote_status_info(self):
+        host = elwand_settings.get("remote_bind", "127.0.0.1") or "127.0.0.1"
+        try:
+            port = int(elwand_settings.get("remote_port", 8787))
+        except (TypeError, ValueError):
+            port = 8787
+        info = {
+            "enabled": bool(self._remote_server_enabled),
+            "running": False,
+            "host": host,
+            "port": port,
+            "address": f"http://{host}:{port}",
+            "clients": 0,
+            "token": self._remote_token(),
+        }
+        if self._remote_server is not None:
+            try:
+                info.update(self._remote_server.status())
+            except Exception:
+                pass
+        return info
+
+    def _start_remote_if_enabled(self):
+        if not elwand_settings.get("remote_enabled", False):
+            return
+        ok, err = self._remote_start(announce=False)
+        if not ok:
+            self.console.warning(f"Remote API: {err}")
+
+    def _remote_start(self, announce=True):
+        """Start the API server with the persisted host/port/token."""
+        if self._remote_server is not None and self._remote_server.running:
+            self._remote_server_enabled = True
+            return True, ""
+        host = elwand_settings.get("remote_bind", "127.0.0.1") or "127.0.0.1"
+        try:
+            port = int(elwand_settings.get("remote_port", 8787))
+        except (TypeError, ValueError):
+            port = 8787
+        try:
+            from src.api import RemoteServer
+            from src.gui.remote import RemoteBackend
+            if self._remote_backend is None:
+                self._remote_backend = RemoteBackend(self, self._remote_hub)
+            server = self._remote_server
+            if server is None:
+                server = RemoteServer(self._remote_backend,
+                                      token=self._remote_token(),
+                                      host=host, port=port)
+            else:
+                server.host = host
+                server.port = port
+                server.set_token(self._remote_token())
+            ok, err = server.start()
+            self._remote_server = server
+        except Exception as e:
+            ok, err = False, str(e)
+        self._remote_server_enabled = bool(ok)
+        elwand_settings.set("remote_enabled", bool(ok))
+        elwand_settings.save()
+        if announce:
+            if ok:
+                self.console.success(
+                    f"Remote API listening on {self._remote_server.address}")
+            else:
+                self.console.error(f"Remote API failed: {err}")
+        if ok:
+            self._remote_publish_status()
+        return ok, err
+
+    def _remote_stop(self, announce=True, persist=True):
+        if self._remote_server is not None:
+            try:
+                self._remote_server.stop()
+            except Exception:
+                pass
+        self._remote_server_enabled = False
+        if persist:
+            elwand_settings.set("remote_enabled", False)
+            elwand_settings.save()
+        if announce:
+            self.console.info("Remote API stopped.")
+        return True, ""
+
+    def _remote_restart(self):
+        was = bool(self._remote_server_enabled
+                   or elwand_settings.get("remote_enabled", False))
+        self._remote_stop(announce=False, persist=False)
+        if was:
+            return self._remote_start(announce=False)
+        return True, ""
+
+    def _remote_set_enabled(self, enabled):
+        if enabled:
+            return self._remote_start()
+        return self._remote_stop()
+
+    def _remote_set_host(self, host):
+        host = (host or "").strip()
+        if not host:
+            return False, "Invalid bind address."
+        elwand_settings.set("remote_bind", host)
+        elwand_settings.save()
+        if self._remote_server is not None and self._remote_server.running:
+            return self._remote_restart()
+        return True, ""
+
+    def _remote_set_port(self, port):
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return False, "Invalid port."
+        if not (1024 <= port <= 65535):
+            return False, "Port must be between 1024 and 65535."
+        elwand_settings.set("remote_port", port)
+        elwand_settings.save()
+        if self._remote_server is not None and self._remote_server.running:
+            return self._remote_restart()
+        return True, ""
+
+    def _remote_regenerate_token(self):
+        from src.api.auth import new_token
+        token = new_token()
+        elwand_settings.set("remote_token", token)
+        elwand_settings.save()
+        if self._remote_server is not None:
+            self._remote_server.set_token(token)
+        return token
+
+    def _remote_new_pairing_code(self):
+        if self._remote_server is None or not self._remote_server.running:
+            ok, err = self._remote_start(announce=False)
+            if not ok:
+                raise RuntimeError(err or "The remote API is not running.")
+        return self._remote_server.new_pairing_code()
+
+    def _remote_tailscale(self):
+        from src.gui.remote import tailscale_info
+        return tailscale_info()
+
+    def _remote_compact(self):
+        """Run Elwand's manual compaction on behalf of the mobile client."""
+        if getattr(self, "_closing", False):
+            raise RuntimeError("Elwand is closing.")
+        if getattr(self, "_llm_running", False):
+            raise RuntimeError("Cannot compact while a turn is running.")
+        if getattr(self, "_remote_compacting", False):
+            raise RuntimeError("Compaction already in progress.")
+        self._remote_compacting = True
+        self._remote_publish("compaction_start", {})
+        self.console._start_thinking_ui()
+
+        def _run():
+            ok = False
+            error = ""
+            try:
+                ok = self._compact_if_needed(force=True)
+                self._save_session()
+            except Exception as e:
+                error = str(e)[:500]
+            finally:
+                self._remote_compacting = False
+                self._safe_after(self.console.stop_thinking)
+                self._remote_publish("compaction_end", {
+                    "ok": bool(ok), "error": error})
+                self._safe_after(self._remote_publish_status)
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _remote_prompt(self, text, mode="agent"):
+        """Submit a prompt received from the mobile client."""
+        text = (text or "").strip()
+        mode = (mode or "agent").strip().lower()
+        if not text:
+            raise ValueError("Empty prompt.")
+        if mode not in ("agent", "consultor"):
+            raise ValueError(f"Unknown mode: {mode}")
+        if getattr(self, "_closing", False):
+            raise RuntimeError("Elwand is closing.")
+        color = "#e6b422" if mode == "consultor" else "#5ba3ec"
+        self.console.user_prompt("User prompt > ", text, color=color)
+        self.console.writeln("")
+        if mode == "consultor":
+            self._consultor_ask(text)
+        else:
+            self._agent_ask(text)
+
+    def _remote_create_session(self, name):
+        sid = sessions.create(name=name or None, activate=False)
+        if not self._switch_to_session(sid):
+            try:
+                sessions.delete(sid)
+            except Exception:
+                pass
+            raise RuntimeError("Cannot create a session while Elwand is busy.")
+        self.console.success(f"Created and switched to session {sid}")
+        self._refresh_session_view()
+        self._remote_publish("sessions_changed", {"active": sid})
+        return sid
+
+    def _remote_rename_session(self, sid, name):
+        if not sessions.session_dir(sid).is_dir():
+            raise ValueError(f"Session not found: {sid}")
+        new_name = sessions.rename(sid, name)
+        self._refresh_session_view()
+        self._remote_publish("sessions_changed", {"active":
+                                                  sessions.get_active_id()})
+        return new_name
+
+    def _refresh_skills_view(self):
+        try:
+            view = self.visualizer.get_view("skills")
+            if view is not None:
+                view.refresh()
+        except Exception:
+            pass
+
     def _tracked_thread(self, name, detail, target, *args):
         """Run `target(*args)` in a daemon thread registered in Process."""
         pid = process_registry.register(name, detail=detail)
@@ -7542,6 +7935,11 @@ class App(tk.Tk):
     def _on_close(self):
         self._save_session()
         self._closing = True
+        if getattr(self, "_remote_server", None) is not None:
+            try:
+                self._remote_server.stop()
+            except Exception:
+                pass
         self._prompt_queue.clear()
         self._agent_mode = False
         self._consultor_mode = False

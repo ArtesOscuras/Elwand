@@ -38,7 +38,8 @@ def serialize_messages(messages):
         tcid = _get(m, "tool_call_id")
         if tcid is not None:
             d["tool_call_id"] = tcid
-        for key in ("_is_context", "_is_compaction", "_is_progress", "_recent"):
+        for key in ("_is_context", "_is_compaction", "_is_progress",
+                    "_recent", "_elwand_mode"):
             v = _get(m, key)
             if v is not None:
                 d[key] = v
