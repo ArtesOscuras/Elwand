@@ -4543,6 +4543,52 @@ class App(tk.Tk):
         else:
             self.console.error(f"Unknown set target: {sub}.")
 
+    def _cmd_set_providers(self, args):
+        from src.llm import config as llm_config
+        cfg = llm_config.load()
+        providers = list(cfg.get("providers", {}).keys())
+        current = cfg.get("active_provider", "")
+        if not args:
+            self.console.info(
+                f"Active provider: {current or '(none)'}\n"
+                f"Available: {', '.join(providers) or '(none)'}\n"
+                f"Usage: set provider <provider>")
+            return
+        target = args[0].lower()
+        match = next((p for p in providers if p.lower() == target), None)
+        if not match:
+            self.console.error(
+                f"Unknown provider: {args[0]}. Available: {', '.join(providers)}")
+            return
+        if match == current:
+            self.console.info(f"Provider is already '{match}'.")
+            return
+        cfg["active_provider"] = match
+        am = cfg.setdefault("active_models", {})
+        if not am.get(match):
+            models = cfg.get("providers", {}).get(match, {}).get("models", [])
+            if models:
+                am[match] = models[0]
+        llm_config.save(cfg)
+        self.console.success(
+            f"Active provider set to '{match}' "
+            f"(model: {llm_config.get_active_model(cfg)}).")
+
+    def _cmd_set_session(self, args):
+        ref = " ".join(args).strip()
+        if not ref:
+            self.console.body("Usage: set session <id|name>")
+            return
+        sid = self._resolve_session_id(ref)
+        if not sid:
+            self.console.error(f"Session not found: {ref}")
+            return
+        before = sessions.get_active_id()
+        if self._switch_to_session(sid) and sid != before:
+            meta = sessions.read_meta(sid)
+            self.console.body(
+                f"Switched to session {meta.get('name') or sid}")
+
     def _cmd_set_skill(self, args):
         """Toggle a skill: `set skill <category> <skill>` (green = on, red = off)."""
         from src.llm import skills as skills_mod
